@@ -181,8 +181,10 @@ network**: click Allow, or the camera cannot be opened ("Failed to download the 
 file"). macOS may ask again after a rebuild. Running `target/release/app` directly from a terminal
 only works if that terminal app has Local Network access.
 
-- **Connect**, then **Live** to see the camera. Drag to draw the scan window around the part;
-  right-drag (or middle-drag) pans and scroll zooms.
+- **Connect**, then **Live** to see the camera. Drag to draw the scan window around the part.
+  Pinch (or the mouse wheel) zooms about the pointer, two-finger scroll or right-drag pans, and
+  the bar above the image has - / + / 1:1 / Reset / Zoom to box (keys + - 1 0 Z). Zoom is display
+  only: measurements always use the full-resolution image. See `docs/ZOOM_AND_OPTICS.md`.
 - Choose **Diameter** or **Thread** mode. In Diameter mode, tick **Apply tolerance** to get
   PASS / FAIL against a nominal and tolerance; it is off by default (reading only) and the choice
   is remembered. In Thread mode pick a thread size; its 2A limits fill in and can be edited.

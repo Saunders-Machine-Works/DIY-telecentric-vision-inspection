@@ -220,3 +220,15 @@ Setup: reticle calibration 30.1346 um/px (re-fit live later: 30.142). Reticle ce
 - Not yet done on the Mac: re-check a certified pin with the old map (the optics were carried over, so confirm the
   calibration still holds before trusting readings); measure jumbo frames on the Mac adapter; the Windows build was not
   re-run after the build.rs change.
+
+### Image zoom (2026-11-26)
+- `crates/app/src/view.rs` (zoom/pan geometry, tested) + toolbar (- / % / + / 1:1 / Reset / Zoom to box) in `app.rs`.
+  Pinch and wheel zoom about the pointer, two-finger scroll pans (egui 0.37 MouseWheelSource), Cmd +/-/0 zoom the image
+  (egui's UI zoom keys turned off). 100 % = one sensor pixel per physical screen pixel (Retina-aware).
+- Detail: live frames switch to full resolution past 100 % (back below 80 %); nearest-neighbour from 200 %, pixel grid
+  from 1200 %, mipmaps when shrunk; x / y / gray readout. Overlays use pixel-centre coordinates (pixel i centred on i),
+  matching the edge finder: verified at 2400 % that edge dots sit in the transition pixels.
+- UI review (sub-agent): 7/10 -> 8.5/10. Fixed half-pixel overlay offset and hint legibility (MUST), plus drag origin,
+  double-click after armed click, Cmd-M/Cmd-Z, resolution hysteresis, resize refit. Open (NICE): uneven nearest pixels at
+  non-integer zoom 2-6x, bigger edge markers at deep zoom, mm readout, Option-click zoom out.
+- Write-up: `docs/ZOOM_AND_OPTICS.md` (fixed telecentric magnification; digital zoom adds no measurement resolution).

@@ -3,6 +3,7 @@
 mod app;
 mod log;
 mod settings;
+mod view;
 mod worker;
 
 use std::path::{Path, PathBuf};

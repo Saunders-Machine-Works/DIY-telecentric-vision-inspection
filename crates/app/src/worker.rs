@@ -10,6 +10,7 @@ use metrology_core::field::FieldMap;
 use metrology_core::image::ImageView;
 use metrology_core::thread_measure::{measure_thread, ThreadFit};
 use metrology_core::thread_teeth::{inspect, TeethReport, ThreadSpec};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -47,6 +48,10 @@ pub struct Frame8 {
 }
 
 pub type LiveSlot = Arc<Mutex<Option<Frame8>>>;
+
+/// Set by the window when it is zoomed in far enough that a half-size live frame would be
+/// magnified on screen; the live stream then sends full-resolution frames.
+pub type FullRes = Arc<AtomicBool>;
 
 pub struct ThreadOutcome {
     pub scan: EdgeScan,
@@ -107,6 +112,20 @@ pub fn halve(pixels: &[u8], width: usize, height: usize) -> Frame8 {
     }
 }
 
+/// One live frame for display: full resolution when asked, else a half-size copy.
+pub fn live_frame(pixels: &[u8], width: usize, height: usize, full: bool) -> Frame8 {
+    if full {
+        Frame8 {
+            width,
+            height,
+            scale: 1,
+            pixels: pixels.to_vec(),
+        }
+    } else {
+        halve(pixels, width, height)
+    }
+}
+
 fn run_job(job: &Job, img: &ImageView) -> Outcome {
     let map = &job.calibration;
     let to_mm = |x: f64, y: f64| map.to_mm(x, y);
@@ -134,6 +153,7 @@ pub fn spawn(
     cmds: Receiver<Cmd>,
     events: Sender<Event>,
     slot: LiveSlot,
+    full_res: FullRes,
     repaint: impl Fn() + Send + 'static,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
@@ -217,7 +237,8 @@ pub fn spawn(
                     let (w, h) = c.size();
                     match c.grab() {
                         Ok(f) => {
-                            let frame = halve(f.pixels(), w, h);
+                            let full = full_res.load(Ordering::Relaxed);
+                            let frame = live_frame(f.pixels(), w, h, full);
                             // only wake the window if it has consumed the previous frame
                             let fresh = slot.lock().map(|mut s| s.replace(frame).is_none());
                             if fresh.unwrap_or(false) {
@@ -251,6 +272,17 @@ mod tests {
         assert_eq!(f.pixels, vec![25, 0]);
         // 255 stays 255 (no overflow in the sum)
         assert_eq!(halve(&[255; 16], 4, 4).pixels, vec![255; 4]);
+    }
+
+    #[test]
+    fn live_frame_is_full_resolution_only_when_asked() {
+        let px = [10, 20, 0, 0, 30, 41, 0, 1];
+        let full = live_frame(&px, 4, 2, true);
+        assert_eq!((full.width, full.height, full.scale), (4, 2, 1));
+        assert_eq!(full.pixels, px.to_vec());
+        let half = live_frame(&px, 4, 2, false);
+        assert_eq!((half.width, half.height, half.scale), (2, 1, 2));
+        assert_eq!(half.pixels, vec![25, 0]);
     }
 
     #[test]

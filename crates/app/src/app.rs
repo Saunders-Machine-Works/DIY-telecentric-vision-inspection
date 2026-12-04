@@ -8,8 +8,9 @@
 //! number (unless the user asks to see it, and then it is marked as not trusted).
 
 use crate::settings::Settings;
+use crate::view::{self, View};
 use crate::worker::{
-    self, Cmd, Event, Frame8, Job, LiveSlot, Measured, Mode, Outcome, ThreadOutcome,
+    self, Cmd, Event, Frame8, FullRes, Job, LiveSlot, Measured, Mode, Outcome, ThreadOutcome,
 };
 use eframe::egui::{self, Color32, Pos2, Rect, RichText, Sense, Stroke, TextureHandle, Vec2};
 use metrology_core::diameter::{Diameter, DiameterWindow};
@@ -20,6 +21,7 @@ use metrology_core::thread_standard::{
 use metrology_core::thread_teeth::{Defect, Side};
 use metrology_core::tolerance::{Spec, Verdict};
 use metrology_core::verdict::{assess_diameter, assess_scan, thread_verdict, ThreadVerdict};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 
@@ -69,10 +71,25 @@ pub struct App {
     rows: (usize, usize),
     cols: (usize, usize),
     texture: Option<TextureHandle>,
+    /// The frame on screen, kept for the pixel readout and to re-upload with another filter.
+    frame: Option<Frame8>,
+    /// The texture currently draws pixels as sharp squares (nearest neighbour).
+    sharp: bool,
+    full_res: FullRes,
     image_size: (usize, usize),
-    zoom: f32,
-    pan: Vec2,
+    view: View,
+    /// The image stage's rectangle on screen, from the last frame drawn.
+    viewport: Rect,
     fit_view: bool,
+    /// The view is showing the whole image; it refits when the window is resized.
+    fitted: bool,
+    /// When a click zoomed in with the zoom box armed: a second click right after it must not
+    /// count as a double-click (which would reset the view).
+    armed_click_at: f64,
+    /// The next left-drag draws a zoom box instead of the scan window.
+    zoom_box_armed: bool,
+    /// Zoom box being drawn: anchor and current corner, in image pixels.
+    zoom_drag: Option<(Vec2, Vec2)>,
     apply_tolerance: bool,
     nominal_in: f64,
     plus_in: f64,
@@ -95,7 +112,12 @@ impl App {
         let (ev_tx, ev_rx) = channel();
         let slot: LiveSlot = Arc::new(Mutex::new(None));
         let ctx = cc.egui_ctx.clone();
-        worker::spawn(cmd_rx, ev_tx, slot.clone(), move || ctx.request_repaint());
+        let full_res: FullRes = Arc::new(AtomicBool::new(false));
+        worker::spawn(cmd_rx, ev_tx, slot.clone(), full_res.clone(), move || {
+            ctx.request_repaint()
+        });
+        // Cmd/Ctrl +/- zoom the image, not the whole interface
+        cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
         let saved = cc
             .storage
             .and_then(|s| s.get_string("settings"))
@@ -124,10 +146,20 @@ impl App {
             rows: saved.rows,
             cols: saved.cols,
             texture: None,
+            frame: None,
+            sharp: false,
+            full_res,
             image_size: (2448, 2048),
-            zoom: 0.3,
-            pan: Vec2::ZERO,
+            view: View {
+                zoom: 0.3,
+                center: Vec2::new(1224.0, 1024.0),
+            },
+            viewport: Rect::from_min_size(Pos2::ZERO, Vec2::splat(1.0)),
             fit_view: true,
+            fitted: true,
+            armed_click_at: f64::NEG_INFINITY,
+            zoom_box_armed: false,
+            zoom_drag: None,
             apply_tolerance: saved.apply_tolerance,
             nominal_in: saved.nominal_in,
             plus_in: saved.plus_in,
@@ -236,16 +268,120 @@ impl App {
         let _ = self.cmds.send(Cmd::Measure(job));
     }
 
-    fn set_frame(&mut self, ctx: &egui::Context, f: &Frame8) {
-        let img = egui::ColorImage::from_gray([f.width, f.height], &f.pixels);
-        match &mut self.texture {
-            Some(t) => t.set(img, egui::TextureOptions::LINEAR),
-            None => {
-                self.texture = Some(ctx.load_texture("view", img, egui::TextureOptions::LINEAR));
-            }
-        }
+    fn set_frame(&mut self, ctx: &egui::Context, f: Frame8) {
         // coordinates everywhere are full-image pixels; a half-size live frame is drawn stretched
         self.image_size = (f.width * f.scale, f.height * f.scale);
+        self.frame = Some(f);
+        self.upload(ctx);
+    }
+
+    /// Send the frame on screen to the GPU with the filter the current zoom calls for.
+    fn upload(&mut self, ctx: &egui::Context) {
+        let Some(f) = &self.frame else { return };
+        let img = egui::ColorImage::from_gray([f.width, f.height], &f.pixels);
+        let options = texture_options(self.sharp);
+        match &mut self.texture {
+            Some(t) => t.set(img, options),
+            None => self.texture = Some(ctx.load_texture("view", img, options)),
+        }
+    }
+
+    fn image_vec(&self) -> Vec2 {
+        Vec2::new(self.image_size.0 as f32, self.image_size.1 as f32)
+    }
+
+    /// Where keyboard and button zooms centre: the pointer if it is over the image, else the
+    /// middle of the view.
+    fn zoom_anchor(&self, ctx: &egui::Context) -> Pos2 {
+        ctx.pointer_hover_pos()
+            .filter(|p| self.viewport.contains(*p))
+            .unwrap_or(self.viewport.center())
+    }
+
+    fn zoom_step(&mut self, ctx: &egui::Context, up: bool, anchor: Pos2) {
+        let ppp = ctx.pixels_per_point();
+        let image = self.image_vec();
+        let lim = view::limits(self.viewport.size(), image, ppp);
+        let z = view::step(self.view.zoom, ppp, up);
+        self.view.zoom_to(self.viewport, image, anchor, z, lim);
+    }
+
+    fn zoom_one_to_one(&mut self, ctx: &egui::Context, anchor: Pos2) {
+        let ppp = ctx.pixels_per_point();
+        let image = self.image_vec();
+        let lim = view::limits(self.viewport.size(), image, ppp);
+        self.view
+            .zoom_to(self.viewport, image, anchor, 1.0 / ppp, lim);
+    }
+
+    fn set_zoom_box(&mut self, armed: bool) {
+        self.zoom_box_armed = armed;
+        self.zoom_drag = None;
+    }
+
+    /// The row of zoom controls above the image.
+    fn zoom_bar(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let ppp = ctx.pixels_per_point();
+        let centre = self.viewport.center();
+        ui.horizontal(|ui| {
+            let small = Vec2::new(28.0, 22.0);
+            if ui
+                .add(egui::Button::new(RichText::new("-").size(16.0)).min_size(small))
+                .on_hover_text("Zoom out  ( - )")
+                .clicked()
+            {
+                self.zoom_step(&ctx, false, centre);
+            }
+            let pct = view::percent(self.view.zoom, ppp);
+            let pct_text = if pct < 10.0 {
+                format!("{pct:.1} %")
+            } else {
+                format!("{pct:.0} %")
+            };
+            ui.add_sized(Vec2::new(56.0, 22.0), egui::Label::new(pct_text))
+                .on_hover_text("100 % = one sensor pixel per screen pixel");
+            if ui
+                .add(egui::Button::new(RichText::new("+").size(16.0)).min_size(small))
+                .on_hover_text("Zoom in  ( + )")
+                .clicked()
+            {
+                self.zoom_step(&ctx, true, centre);
+            }
+            if ui
+                .button("1:1")
+                .on_hover_text("One sensor pixel per screen pixel  ( 1 )")
+                .clicked()
+            {
+                self.zoom_one_to_one(&ctx, centre);
+            }
+            if ui
+                .button("Reset")
+                .on_hover_text("Fit the whole image  ( 0, or double-click the image )")
+                .clicked()
+            {
+                self.fit_view = true;
+            }
+            let mut armed = self.zoom_box_armed;
+            if ui
+                .toggle_value(&mut armed, "Zoom to box (Z)")
+                .on_hover_text(
+                    "Then drag a box on the image to fill the view with it. Esc cancels.",
+                )
+                .changed()
+            {
+                self.set_zoom_box(armed);
+            }
+            ui.separator();
+            let detail = if view::pixel_grid(self.view.zoom, ppp) {
+                "sensor pixels outlined"
+            } else if view::sharp_pixels(self.view.zoom, ppp) {
+                "sensor pixels shown sharp"
+            } else {
+                ""
+            };
+            ui.label(RichText::new(detail).color(Color32::GRAY));
+        });
     }
 
     fn drain_events(&mut self, ctx: &egui::Context) {
@@ -272,11 +408,11 @@ impl App {
                 Event::FrameReady => {
                     let frame = self.slot.lock().ok().and_then(|mut s| s.take());
                     if let Some(f) = frame.filter(|_| !self.hold_image) {
-                        self.set_frame(ctx, &f);
+                        self.set_frame(ctx, f);
                     }
                 }
                 Event::Measured(m, f) => {
-                    self.set_frame(ctx, &f);
+                    self.set_frame(ctx, f);
                     self.status = format!(
                         "measured in {:.2} s (grab {:.2} s, compute {:.2} s)",
                         (m.grab + m.compute).as_secs_f64(),
@@ -396,42 +532,94 @@ impl App {
 
     fn stage(&mut self, ui: &mut egui::Ui) {
         let (rect, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
+        let resized = self.viewport.size() != rect.size();
+        self.viewport = rect;
+        let ctx = ui.ctx().clone();
+        let ppp = ctx.pixels_per_point();
+        let image = self.image_vec();
+        let lim = view::limits(rect.size(), image, ppp);
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0.0, Color32::from_gray(18));
-        let (w, h) = (self.image_size.0 as f32, self.image_size.1 as f32);
-        if self.fit_view || resp.double_clicked() {
-            self.zoom = (rect.width() / w).min(rect.height() / h).max(0.01);
-            self.pan = Vec2::ZERO;
+        let now = ctx.input(|i| i.time);
+        let double_click =
+            resp.double_clicked() && !self.zoom_box_armed && now - self.armed_click_at > 0.6;
+        if self.fit_view || double_click || (self.fitted && resized) {
+            self.view = View::fit(rect.size(), image);
             self.fit_view = false;
+        }
+
+        // Trackpad: pinch zooms, two-finger scroll pans. Mouse wheel zooms. Both zoom about the
+        // pointer. Cmd/Ctrl-scroll arrives as a zoom too (egui folds it into zoom_delta).
+        if resp.hovered() {
+            let anchor = resp.hover_pos().unwrap_or(rect.center());
+            let (pinch, pan, notches) = ui.input(|i| {
+                let (mut pan, mut notches) = (Vec2::ZERO, 0.0f32);
+                for e in &i.events {
+                    let egui::Event::MouseWheel {
+                        unit,
+                        delta,
+                        source,
+                        modifiers,
+                        ..
+                    } = e
+                    else {
+                        continue;
+                    };
+                    if modifiers.command || modifiers.ctrl {
+                        continue; // egui turns these into zoom_delta
+                    }
+                    match source {
+                        egui::MouseWheelSource::Trackpad | egui::MouseWheelSource::Momentum => {
+                            pan += *delta
+                        }
+                        _ => {
+                            notches += match unit {
+                                egui::MouseWheelUnit::Line => delta.y,
+                                egui::MouseWheelUnit::Point => delta.y / 50.0,
+                                egui::MouseWheelUnit::Page => delta.y * 10.0,
+                            }
+                        }
+                    }
+                }
+                (i.zoom_delta(), pan, notches)
+            });
+            if pinch != 1.0 {
+                self.view.zoom_about(rect, image, anchor, pinch, lim);
+            }
+            if pan != Vec2::ZERO {
+                self.view.pan_by(pan, image);
+            }
+            if notches != 0.0 {
+                self.view
+                    .zoom_about(rect, image, anchor, 1.2f32.powf(notches), lim);
+            }
         }
         if resp.dragged_by(egui::PointerButton::Secondary)
             || resp.dragged_by(egui::PointerButton::Middle)
         {
-            self.pan += resp.drag_delta();
+            self.view.pan_by(resp.drag_delta(), image);
         }
-        if resp.hovered() {
-            let scroll = ui.input(|i| i.smooth_scroll_delta.y);
-            if scroll != 0.0 {
-                let old = self.zoom;
-                self.zoom = (self.zoom * (scroll * 0.002).exp()).clamp(0.02, 40.0);
-                if let Some(p) = resp.hover_pos() {
-                    // keep the image point under the cursor fixed
-                    let origin = rect.center() + self.pan - Vec2::new(w, h) * 0.5 * old;
-                    let img_pt = (p - origin) / old;
-                    let new_origin = p - img_pt * self.zoom;
-                    self.pan = new_origin + Vec2::new(w, h) * 0.5 * self.zoom - rect.center();
+
+        // Left button: a zoom box when armed, otherwise the scan window.
+        let to_img = |v: View, p: Pos2| v.to_image(rect, p).clamp(Vec2::ZERO, image);
+        if resp.drag_started_by(egui::PointerButton::Primary) {
+            // where the button went down, not where the drag threshold was crossed
+            let origin = ctx.input(|i| i.pointer.press_origin());
+            if let Some(p) = origin.or(resp.interact_pointer_pos()) {
+                let a = to_img(self.view, p);
+                if self.zoom_box_armed {
+                    self.zoom_drag = Some((a, a));
+                } else {
+                    self.roi_anchor = Some(a);
                 }
             }
         }
-        let origin = rect.center() + self.pan - Vec2::new(w, h) * 0.5 * self.zoom;
-        // left-drag draws the scan window
         if resp.dragged_by(egui::PointerButton::Primary) {
             if let Some(p) = resp.interact_pointer_pos() {
-                let img = ((p - origin) / self.zoom).clamp(Vec2::ZERO, Vec2::new(w, h));
-                if resp.drag_started_by(egui::PointerButton::Primary) {
-                    self.roi_anchor = Some(img);
-                }
-                if let Some(a) = self.roi_anchor {
+                let img = to_img(self.view, p);
+                if let Some((a, _)) = self.zoom_drag {
+                    self.zoom_drag = Some((a, img));
+                } else if let Some(a) = self.roi_anchor {
                     let (x0, x1, y0, y1) = (
                         a.x.min(img.x),
                         a.x.max(img.x),
@@ -446,24 +634,95 @@ impl App {
             }
         }
         if resp.drag_stopped() {
+            if let Some((a, b)) = self.zoom_drag.take() {
+                let on_screen = (b - a).abs() * self.view.zoom;
+                if on_screen.x >= 8.0 && on_screen.y >= 8.0 {
+                    self.view = View::boxed(rect, image, a, b, lim);
+                }
+                self.zoom_box_armed = false;
+            }
             self.roi_anchor = None;
         }
-        painter.text(
-            rect.left_bottom() + Vec2::new(8.0, -8.0),
-            egui::Align2::LEFT_BOTTOM,
-            "drag: scan window    right-drag: pan    wheel: zoom    double-click: fit",
-            egui::FontId::proportional(12.0),
-            Color32::from_gray(150),
+        // a click (no drag) while armed zooms one step in at that point
+        if self.zoom_box_armed && resp.clicked() {
+            if let Some(p) = resp.interact_pointer_pos() {
+                self.zoom_step(&ctx, true, p);
+            }
+            self.set_zoom_box(false);
+            self.armed_click_at = now;
+        }
+        if resp.hovered() {
+            let icon = if self.zoom_box_armed {
+                egui::CursorIcon::ZoomIn
+            } else if resp.dragged_by(egui::PointerButton::Secondary) {
+                egui::CursorIcon::Grabbing
+            } else {
+                egui::CursorIcon::Crosshair
+            };
+            ctx.set_cursor_icon(icon);
+        }
+
+        // Detail follows the zoom: full-resolution live frames once a half-size frame would be
+        // magnified, sharp sensor pixels past 2 screen pixels each, a pixel grid past 12.
+        let full_now = self.full_res.load(Ordering::Relaxed);
+        self.full_res.store(
+            view::wants_full_res(self.view.zoom, ppp, full_now),
+            Ordering::Relaxed,
         );
-        let to_screen = |x: f64, y: f64| origin + Vec2::new(x as f32, y as f32) * self.zoom;
+        self.fitted = self.view == View::fit(rect.size(), image);
+        let sharp = view::sharp_pixels(self.view.zoom, ppp);
+        if sharp != self.sharp {
+            self.sharp = sharp;
+            self.upload(&ctx);
+        }
+
+        let v = self.view;
+        let to_screen = |x: f64, y: f64| v.to_screen(rect, Vec2::new(x as f32, y as f32));
         if let Some(tex) = &self.texture {
-            let image_rect = Rect::from_min_size(origin, Vec2::new(w, h) * self.zoom);
+            let image_rect = v.image_rect(rect, image);
             painter.image(
                 tex.id(),
                 image_rect,
                 Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
                 Color32::WHITE,
             );
+            if view::pixel_grid(v.zoom, ppp) {
+                // pixel borders lie half way between pixel centres
+                let lo = (v.to_image(rect, rect.min) + Vec2::splat(0.5))
+                    .floor()
+                    .max(Vec2::ZERO)
+                    - Vec2::splat(0.5);
+                let hi = (v.to_image(rect, rect.max) + Vec2::splat(0.5))
+                    .ceil()
+                    .min(image)
+                    - Vec2::splat(0.5);
+                let grid = Stroke::new(
+                    1.0 / ppp,
+                    Color32::from_rgba_unmultiplied(128, 128, 128, 90),
+                );
+                let mut x = lo.x;
+                while x <= hi.x {
+                    painter.line_segment(
+                        [
+                            v.to_screen(rect, Vec2::new(x, lo.y)),
+                            v.to_screen(rect, Vec2::new(x, hi.y)),
+                        ],
+                        grid,
+                    );
+                    x += 1.0;
+                }
+                let mut y = lo.y;
+                while y <= hi.y {
+                    painter.line_segment(
+                        [
+                            v.to_screen(rect, Vec2::new(lo.x, y)),
+                            v.to_screen(rect, Vec2::new(hi.x, y)),
+                        ],
+                        grid,
+                    );
+                    y += 1.0;
+                }
+            }
         } else {
             painter.text(
                 rect.center(),
@@ -495,6 +754,60 @@ impl App {
             for (l, r) in left.iter().step_by(step).zip(right.iter().step_by(step)) {
                 painter.circle_filled(to_screen(l.0, l.1), 1.8, Color32::from_rgb(60, 220, 255));
                 painter.circle_filled(to_screen(r.0, r.1), 1.8, Color32::from_rgb(255, 150, 60));
+            }
+        }
+        // the zoom box being drawn
+        if let Some((a, b)) = self.zoom_drag {
+            let r = Rect::from_two_pos(v.to_screen(rect, a), v.to_screen(rect, b));
+            painter.rect_filled(r, 0.0, Color32::from_rgba_unmultiplied(80, 180, 255, 30));
+            painter.rect_stroke(
+                r,
+                0.0,
+                Stroke::new(1.5, Color32::from_rgb(80, 180, 255)),
+                egui::StrokeKind::Inside,
+            );
+        }
+
+        let hint = if self.zoom_box_armed {
+            "drag a box to zoom to it    click: zoom in one step    Esc: cancel"
+        } else {
+            "drag: scan window    pinch or wheel: zoom    two-finger scroll or right-drag: pan    double-click: fit"
+        };
+        let hint_color = if self.zoom_box_armed {
+            Color32::from_rgb(80, 180, 255)
+        } else {
+            Color32::from_gray(150)
+        };
+        text_on_plate(
+            &painter,
+            rect.left_bottom() + Vec2::new(8.0, -8.0),
+            egui::Align2::LEFT_BOTTOM,
+            hint,
+            egui::FontId::proportional(12.0),
+            hint_color,
+        );
+        // pixel readout under the pointer
+        if let (Some(p), Some(f)) = (resp.hover_pos(), &self.frame) {
+            if let Some((x, y)) = view::pixel_at(v.to_image(rect, p), image) {
+                let gray = f
+                    .pixels
+                    .get((y / f.scale) * f.width + x / f.scale)
+                    .copied()
+                    .unwrap_or(0);
+                // a half-size live frame holds 2 x 2 means, not this pixel's own value
+                let gray = if f.scale == 1 {
+                    format!("gray {gray}")
+                } else {
+                    format!("gray ~{gray} (2x2)")
+                };
+                text_on_plate(
+                    &painter,
+                    rect.right_bottom() + Vec2::new(-8.0, -8.0),
+                    egui::Align2::RIGHT_BOTTOM,
+                    &format!("x {x}   y {y}   {gray}"),
+                    egui::FontId::monospace(12.0),
+                    Color32::from_gray(225),
+                );
             }
         }
     }
@@ -916,12 +1229,80 @@ fn show_thread(
     ui.label(format!("time {secs:.2} s"));
 }
 
+/// Text on a dark translucent plate, so it stays readable over the bright backlight.
+fn text_on_plate(
+    painter: &egui::Painter,
+    pos: Pos2,
+    align: egui::Align2,
+    text: &str,
+    font: egui::FontId,
+    color: Color32,
+) {
+    let galley = painter.layout_no_wrap(text.to_owned(), font, color);
+    let r = align.anchor_size(pos, galley.size());
+    painter.rect_filled(
+        r.expand2(Vec2::new(6.0, 3.0)),
+        4.0,
+        Color32::from_rgba_unmultiplied(0, 0, 0, 170),
+    );
+    painter.galley(r.min, galley, color);
+}
+
+/// Linear (smooth) between sensor pixels until they are big enough to be worth seeing as squares;
+/// mipmapped when shrunk, so a periodic thread does not alias into moire.
+fn texture_options(sharp: bool) -> egui::TextureOptions {
+    let magnification = if sharp {
+        egui::TextureFilter::Nearest
+    } else {
+        egui::TextureFilter::Linear
+    };
+    egui::TextureOptions {
+        magnification,
+        // mipmaps only matter when shrinking; skip rebuilding them per live frame when magnified
+        mipmap_mode: (!sharp).then_some(egui::TextureFilter::Linear),
+        ..egui::TextureOptions::LINEAR
+    }
+}
+
+impl App {
+    /// Shortcuts, only while no text field has the keyboard: M measure, Z zoom box, Esc cancel,
+    /// + / - zoom, 1 one-to-one, 0 fit (Cmd + / - / 0 as well).
+    fn keyboard(&mut self, ctx: &egui::Context) {
+        use egui::Key;
+        let pressed = |k: Key| ctx.input(|i| i.key_pressed(k));
+        // letters only bare: Cmd-M (minimise) and Cmd-Z (undo) must not measure or arm the box
+        let bare = ctx.input(|i| !i.modifiers.command && !i.modifiers.ctrl && !i.modifiers.alt);
+        if bare && pressed(Key::M) {
+            self.start_measure();
+        }
+        if bare && pressed(Key::Z) {
+            self.set_zoom_box(!self.zoom_box_armed);
+        }
+        if pressed(Key::Escape) {
+            self.set_zoom_box(false);
+        }
+        let anchor = self.zoom_anchor(ctx);
+        if pressed(Key::Plus) || pressed(Key::Equals) {
+            self.zoom_step(ctx, true, anchor);
+        }
+        if pressed(Key::Minus) {
+            self.zoom_step(ctx, false, anchor);
+        }
+        if pressed(Key::Num1) {
+            self.zoom_one_to_one(ctx, anchor);
+        }
+        if pressed(Key::Num0) {
+            self.fit_view = true;
+        }
+    }
+}
+
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.drain_events(&ctx);
-        if ctx.memory(|m| m.focused().is_none()) && ctx.input(|i| i.key_pressed(egui::Key::M)) {
-            self.start_measure();
+        if ctx.memory(|m| m.focused().is_none()) {
+            self.keyboard(&ctx);
         }
         egui::Panel::top("top").show(ui, |ui| self.top_bar(ui));
         egui::Panel::right("inspector")
@@ -929,7 +1310,10 @@ impl eframe::App for App {
             .show(ui, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| self.inspector(ui));
             });
-        egui::CentralPanel::default().show(ui, |ui| self.stage(ui));
+        egui::CentralPanel::default().show(ui, |ui| {
+            self.zoom_bar(ui);
+            self.stage(ui);
+        });
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
