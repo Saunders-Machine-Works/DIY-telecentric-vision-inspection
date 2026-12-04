@@ -10,7 +10,7 @@ It was built at Saunders Machine Works as a replacement for calipers and microme
 of gage pins, thread gages and turned parts from about #10 to 1/2 in.
 
 > **Status: working prototype.** It measures reliably on the rig described below, but it isn't a
-> finished product. Windows only (the only platform built and tested). See
+> finished product. Runs on Windows and macOS (both built and tested on the same rig). See
 > [Known limits](#known-limits) before relying on a reading.
 
 ## Results so far
@@ -73,7 +73,7 @@ The code is a Rust workspace:
 | 1 | **Advanced Illumination CX0404-455C1** backlight | 4 × 4 in, blue 455 nm |
 | 1 | **SignaTech DCS-100E** LED controller, plus its power supply | Drives the backlight |
 | 1 | Gigabit Ethernet port for the camera, ideally a dedicated one | Plus PoE (injector or PoE switch) or I/O-cable power for the camera |
-| 1 | Windows 10/11 PC | Any modern machine; computing a measurement takes milliseconds |
+| 1 | Windows 10/11 PC or Mac | Any modern machine; computing a measurement takes milliseconds. A Mac needs a wired Ethernet adapter for the camera (see Setup) |
 
 ### Calibration and reference standards
 
@@ -216,7 +216,8 @@ header comment documents its arguments.
 
 ## Known limits
 
-- One camera, one rig, Windows only.
+- One camera, one rig. Windows and macOS (the Mac talks to the camera through a small C++
+  wrapper, because pylon for macOS has no C API).
 - **Vertical parts are the main mode.** A horizontal part sees a wider light cone along its
   diameter and reads about 0.0007 in small unless the window is narrowed. The rig v2
   horizontal V-block carrier isn't designed yet.

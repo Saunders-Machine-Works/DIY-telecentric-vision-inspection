@@ -232,3 +232,11 @@ Setup: reticle calibration 30.1346 um/px (re-fit live later: 30.142). Reticle ce
   double-click after armed click, Cmd-M/Cmd-Z, resolution hysteresis, resize refit. Open (NICE): uneven nearest pixels at
   non-integer zoom 2-6x, bigger edge markers at deep zoom, mm readout, Option-click zoom out.
 - Write-up: `docs/ZOOM_AND_OPTICS.md` (fixed telecentric magnification; digital zoom adds no measurement resolution).
+
+### Handoff to Grant (2026-12-04)
+- Permanent host: this Windows PC (camera, lens, tunnel and pylon 7.5 with the Developer component installed; Rust 1.100). After `git pull`, run `.\run_app.ps1`: it rebuilds what changed (~20 s) and starts the app. Double-clicking `target\release\app.exe` runs the previous build until you rebuild.
+- Windows build re-checked after the macOS build.rs change: 215 tests, clippy -D warnings and fmt pass; release app launches; camera opens and grabs.
+- Calibration: `captures\calibration.txt` is the old PC's map (2026-11-07), gitignored, so it lives only on this PC (copy in `calibration_oldpc.txt`). Pin checks with it under the tunnel: 0.4991 pin 0.49908, 0.49914, 0.49916 in (three sessions); 0.5009 pin close in the app. Do NOT replace it with a new reticle fit made under the tunnel light (reads ~0.02 % large, cause unknown; see 2026-11-19 entry).
+- Scan rows must stay inside the map's region (rows 851-1610, columns 686-1683).
+- Git: work on your own branch, PR into `main`. `.github/CODEOWNERS` names @alexpinson5 as the only code owner; add the new maintainer there. Hooks are enabled in this clone (`core.hooksPath .githooks`). CI runs fmt, clippy and the metrology-core tests only (no pylon in CI), so test camera/app changes on this PC.
+- Open: why a tunnel-light reticle fit reads large; macOS re-check of a certified pin with the old map and jumbo frames on the Mac adapter; items listed under "Open" in the app entries above.
