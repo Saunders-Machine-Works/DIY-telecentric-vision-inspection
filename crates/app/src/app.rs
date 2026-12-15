@@ -2,27 +2,25 @@
 //!
 //! Layout follows what worked in the reviewed tools: one image stage, a top bar of the few
 //! actions (connect, live, measure), and an inspector with the settings and the results table.
-//! Nothing here measures anything or decides anything: it builds a `Job`, the camera thread runs
-//! it, `metrology_core::verdict` decides whether the reading can be believed and what the verdict
-//! is, and this file only shows that. A reading that cannot be believed shows no verdict and no
+//! A part is measured as its recipe's features (a thread, plain diameters, ...), each in its own
+//! scan window on the same image. Nothing here measures anything or decides anything: it builds
+//! a `Job`, the camera thread runs it, `judge` decides whether each reading can be believed and
+//! what the verdicts are, and this file (with `results`) only shows that. A reading that cannot be believed shows no verdict and no
 //! number (unless the user asks to see it, and then it is marked as not trusted).
 
-use crate::judge::{judge, Call, DiameterCriteria, Judgement};
-use crate::recipe::{self, LimitsIn, Recipe};
+use crate::judge::{judge_feature, judge_part, DiameterCriteria};
+use crate::recipe::{self, catalog, Feature, LimitsIn, Recipe, MAX_FEATURES};
+use crate::results::{
+    big_chip, call_colour, judgement_block, show_diameter, show_thread, AMBER, GREEN, PART_CHIP,
+    RED,
+};
 use crate::settings::Settings;
 use crate::view::{self, View};
 use crate::worker::{
-    self, Cmd, Event, Frame8, FullRes, Job, LiveSlot, Measured, Mode, Outcome, ThreadOutcome,
+    self, Cmd, Event, FeatureJob, Frame8, FullRes, Job, LiveSlot, Measured, Mode, Outcome,
 };
 use eframe::egui::{self, Color32, Pos2, Rect, RichText, Sense, Stroke, TextureHandle, Vec2};
-use metrology_core::diameter::{Diameter, DiameterWindow};
 use metrology_core::field::FieldMap;
-use metrology_core::thread_standard::{
-    fit as fit_range, unified_catalog, Fit, ThreadLimits, MM_PER_IN,
-};
-use metrology_core::thread_teeth::{Defect, Side};
-use metrology_core::tolerance::Spec;
-use metrology_core::verdict::assess_scan;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
@@ -42,11 +40,6 @@ enum Confirm {
     Load(String),
 }
 
-const GREEN: Color32 = Color32::from_rgb(40, 160, 70);
-const AMBER: Color32 = Color32::from_rgb(220, 160, 20);
-const RED: Color32 = Color32::from_rgb(210, 50, 50);
-const GREY: Color32 = Color32::from_rgb(110, 110, 120);
-
 pub struct App {
     cmds: Sender<Cmd>,
     events: Receiver<Event>,
@@ -54,12 +47,9 @@ pub struct App {
     status: String,
     connected: bool,
     live: bool,
-    mode: Mode,
     cal_path: String,
     calibration: Option<Arc<FieldMap>>,
     cal_note: String,
-    rows: (usize, usize),
-    cols: (usize, usize),
     texture: Option<TextureHandle>,
     /// The frame on screen, kept for the pixel readout and to re-upload with another filter.
     frame: Option<Frame8>,
@@ -80,14 +70,10 @@ pub struct App {
     zoom_box_armed: bool,
     /// Zoom box being drawn: anchor and current corner, in image pixels.
     zoom_drag: Option<(Vec2, Vec2)>,
-    apply_tolerance: bool,
-    nominal_in: f64,
-    plus_in: f64,
-    minus_in: f64,
-    guard_in: f64,
-    catalog: Vec<ThreadLimits>,
-    chosen: usize,
-    limits_in: LimitsIn,
+    /// The part's features as they stand in the editor (never empty), and the one being edited
+    /// (whose scan window a left-drag draws).
+    features: Vec<Feature>,
+    sel: usize,
     show_untrusted: bool,
     /// The recipe last loaded or saved, and its contents then (to show unsaved edits).
     recipe_name: String,
@@ -124,7 +110,6 @@ impl App {
             .and_then(|s| s.get_string("settings"))
             .map(|t| Settings::from_text(&t))
             .unwrap_or_default();
-        let catalog = unified_catalog();
         let mut app = App {
             cmds: cmd_tx,
             events: ev_rx,
@@ -132,12 +117,9 @@ impl App {
             status: "starting".into(),
             connected: false,
             live: false,
-            mode: Mode::Diameter,
             cal_path: saved.cal_path,
             calibration: None,
             cal_note: String::new(),
-            rows: (0, 1),
-            cols: (0, 1),
             texture: None,
             frame: None,
             sharp: false,
@@ -153,14 +135,8 @@ impl App {
             armed_click_at: f64::NEG_INFINITY,
             zoom_box_armed: false,
             zoom_drag: None,
-            apply_tolerance: false,
-            nominal_in: 0.0,
-            plus_in: 0.0,
-            minus_in: 0.0,
-            guard_in: 0.0,
-            limits_in: LimitsIn::of(&catalog[0]),
-            catalog,
-            chosen: 0,
+            features: Vec::new(),
+            sel: 0,
             show_untrusted: false,
             recipe_entry: String::new(),
             recipe_saved: None,
@@ -208,35 +184,22 @@ impl App {
     /// The part setup as it stands in the editor.
     fn recipe(&self) -> Recipe {
         Recipe {
-            rows: self.rows,
-            cols: self.cols,
-            thread_mode: self.mode == Mode::Thread,
-            apply_tolerance: self.apply_tolerance,
-            nominal_in: self.nominal_in,
-            plus_in: self.plus_in,
-            minus_in: self.minus_in,
-            guard_in: self.guard_in,
-            thread_size: self.catalog[self.chosen].name.clone(),
-            limits_in: self.limits_in,
+            features: self.features.clone(),
         }
     }
 
-    /// Put `r` into the editor. The size is always a catalogue size (parsing keeps the default
-    /// for any other); the fallback only guards against that changing.
+    /// Put `r` into the editor, editing its first feature.
     fn apply_recipe(&mut self, r: &Recipe) {
-        self.mode = if r.thread_mode {
-            Mode::Thread
-        } else {
-            Mode::Diameter
-        };
-        (self.rows, self.cols) = (r.rows, r.cols);
-        self.apply_tolerance = r.apply_tolerance;
-        (self.nominal_in, self.plus_in) = (r.nominal_in, r.plus_in);
-        (self.minus_in, self.guard_in) = (r.minus_in, r.guard_in);
-        match self.catalog.iter().position(|t| t.name == r.thread_size) {
-            Some(i) => (self.chosen, self.limits_in) = (i, r.limits_in),
-            None => (self.chosen, self.limits_in) = (0, LimitsIn::of(&self.catalog[0])),
+        self.features = r.features.clone();
+        if self.features.is_empty() {
+            self.features.push(Feature::default());
         }
+        self.sel = 0;
+    }
+
+    /// The feature being edited.
+    fn feature(&self) -> &Feature {
+        &self.features[self.sel]
     }
 
     fn recipe_message(&mut self, text: String, failed: bool) {
@@ -281,7 +244,7 @@ impl App {
         let edited = self
             .recipe_saved
             .as_ref()
-            .is_some_and(|r| *r != self.recipe());
+            .is_some_and(|r| r.features != self.features);
         // while a prompt is open nothing else may change which recipe it is about: a Replace
         // confirmed after loading another recipe would write that one's setup over this one
         let idle = self.recipe_confirm.is_none();
@@ -378,54 +341,36 @@ impl App {
         }
     }
 
-    fn tpi(&self) -> f64 {
-        self.catalog[self.chosen].tpi()
+    /// What the camera thread is asked to measure for each feature.
+    fn feature_jobs(&self) -> Vec<FeatureJob> {
+        self.features
+            .iter()
+            .map(|f| FeatureJob {
+                mode: if f.thread_mode {
+                    Mode::Thread
+                } else {
+                    Mode::Diameter
+                },
+                window: f.window(),
+                tpi: f.tpi(),
+            })
+            .collect()
     }
 
-    /// The limits as they stand in the editor, in millimetres.
-    fn limits_mm(&self) -> ThreadLimits {
-        let mut l = self.catalog[self.chosen].clone();
-        let l_in = self.limits_in;
-        l.major_max_mm = l_in.major_max * MM_PER_IN;
-        l.major_min_mm = l_in.major_min * MM_PER_IN;
-        l.minor_max_mm = l_in.minor_max * MM_PER_IN;
-        l.minor_min_mm = l_in.minor_min * MM_PER_IN;
-        l.pd_max_mm = l_in.pd_max * MM_PER_IN;
-        l.pd_min_mm = l_in.pd_min * MM_PER_IN;
-        l
-    }
-
-    fn window(&self) -> DiameterWindow {
-        DiameterWindow {
-            rows: self.rows,
-            cols: self.cols,
-        }
-    }
-
-    /// The tolerance as it stands in the editor: `None` when switched off.
-    fn diameter_criteria(&self) -> DiameterCriteria {
-        DiameterCriteria {
-            spec: self
-                .apply_tolerance
-                .then(|| Spec::new(self.nominal_in, self.plus_in, self.minus_in)),
-            guard_in: self.guard_in,
-        }
-    }
-
-    /// The verdict of `m` against the settings now in the editor.
-    fn judgement(&self, m: &Measured) -> Judgement {
-        judge(&m.outcome, &self.diameter_criteria(), &self.limits_mm())
-    }
-
-    /// True when `m` was measured with the mode, window, thread and calibration now selected.
+    /// True when `m` was measured with exactly the features and calibration now shown. Any edit
+    /// (a tolerance too) asks for a new measurement, so the screen always shows the verdict the
+    /// log recorded for it.
     fn is_current(&self, m: &Measured) -> bool {
-        m.job.mode == self.mode
-            && m.job.window == self.window()
-            && (m.job.tpi - self.tpi()).abs() < 1e-9
+        m.job.recipe.features == self.features
             && self
                 .calibration
                 .as_ref()
                 .is_some_and(|c| Arc::ptr_eq(c, &m.job.calibration))
+    }
+
+    /// The last measurement, if it belongs to the setup now shown.
+    fn current(&self) -> Option<&Measured> {
+        self.last.as_deref().filter(|m| self.is_current(m))
     }
 
     fn load_calibration(&mut self) {
@@ -449,19 +394,25 @@ impl App {
     }
 
     fn start_measure(&mut self) {
-        let Some(cal) = self.calibration.clone() else {
-            self.status = "load a calibration first".into();
+        let recipe = self.recipe();
+        let refused = measure_refusal(
+            self.calibration.is_some(),
+            self.connected,
+            self.busy,
+            &recipe,
+        );
+        let (Ok(()), Some(cal)) = (refused.clone(), self.calibration.clone()) else {
+            if let Err(why) = refused {
+                self.status = format!("cannot measure: {why}");
+            }
             return;
         };
-        if !self.connected || self.busy {
-            return;
-        }
         self.busy = true;
         self.status = "measuring".into();
         let job = Job {
-            mode: self.mode,
-            window: self.window(),
-            tpi: self.tpi(),
+            features: self.feature_jobs(),
+            recipe_name: logged_name(&self.recipe_name, self.recipe_saved.as_ref(), &recipe),
+            recipe,
             calibration: cal,
         };
         let _ = self.cmds.send(Cmd::Measure(job));
@@ -638,27 +589,22 @@ impl App {
     }
 
     /// One line per measurement in `measurements.csv`, with the verdict as it stood.
+    /// The measurement's rows in `measurements.csv`, judged against the recipe it was taken
+    /// with.
     fn log_measurement(&mut self, m: &Measured) {
-        let unix = std::time::SystemTime::now()
+        let id = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-        let j = self.judgement(m);
-        let mode = match m.job.mode {
-            Mode::Diameter => "diameter",
-            Mode::Thread => "thread",
-        };
-        // the raw reading is logged even when untrusted: the verdict and notes say why
-        let value = match &m.outcome {
-            Outcome::Diameter(Ok(d)) => format!("{:.5} in", d.diameter_mm / MM_PER_IN),
-            Outcome::Thread(Ok(t)) => t.fit.as_ref().map_or(String::new(), |f| {
-                format!("pitch diameter {:.5} in", f.pd_mm / MM_PER_IN)
-            }),
-            Outcome::Diameter(Err(_)) | Outcome::Thread(Err(_)) => String::new(),
-        };
-        let (verdict, notes) = (j.call.label(), j.notes());
-        let line = crate::log::row(unix, mode, &value, verdict, &notes);
-        if let Err(e) = crate::log::append("measurements.csv", &line) {
-            self.status = format!("could not write measurements.csv: {e}");
+            .map_or(0, |d| d.as_millis() as u64);
+        let rows = crate::log::part_rows(id, &m.job.recipe_name, &m.job.recipe, &m.outcomes);
+        match crate::log::append(Path::new("measurements.csv"), &rows) {
+            Ok(None) => {}
+            Ok(Some(old)) => {
+                self.status = format!(
+                    "measurements.csv has new columns: the old file was kept as {}",
+                    old.display()
+                );
+            }
+            Err(e) => self.status = format!("could not write measurements.csv: {e}"),
         }
     }
 
@@ -686,10 +632,16 @@ impl App {
             }
             let measure = egui::Button::new(RichText::new("Measure (M)").strong().size(18.0))
                 .min_size(Vec2::new(150.0, 30.0));
-            if ui
-                .add_enabled(self.connected && !self.busy, measure)
-                .clicked()
-            {
+            let name_problem = self.recipe().name_problem();
+            let resp = ui.add_enabled(
+                self.connected && !self.busy && name_problem.is_none(),
+                measure,
+            );
+            let resp = match &name_problem {
+                Some(why) => resp.on_disabled_hover_text(format!("Fix the features first: {why}")),
+                None => resp,
+            };
+            if resp.clicked() {
                 self.start_measure();
             }
             ui.separator();
@@ -798,8 +750,9 @@ impl App {
                         a.y.max(img.y),
                     );
                     if x1 - x0 >= 20.0 && y1 - y0 >= 20.0 {
-                        self.cols = (x0 as usize, x1 as usize);
-                        self.rows = (y0 as usize, y1 as usize);
+                        let f = &mut self.features[self.sel];
+                        f.cols = (x0 as usize, x1 as usize);
+                        f.rows = (y0 as usize, y1 as usize);
                     }
                 }
             }
@@ -903,28 +856,53 @@ impl App {
                 Color32::GRAY,
             );
         }
-        // the scan window
-        let roi = Rect::from_two_pos(
-            to_screen(self.cols.0 as f64, self.rows.0 as f64),
-            to_screen(self.cols.1 as f64, self.rows.1 as f64),
-        );
-        painter.rect_stroke(
-            roi,
-            0.0,
-            Stroke::new(1.0, Color32::from_rgb(230, 200, 40)),
-            egui::StrokeKind::Inside,
-        );
-        // the measured edges, only while they belong to the window drawn
-        if let Some(m) = self.last.as_ref().filter(|m| self.is_current(m)) {
-            let (left, right): (&[Px], &[Px]) = match &m.outcome {
-                Outcome::Diameter(Ok(d)) => (&d.left_px, &d.right_px),
-                Outcome::Thread(Ok(t)) => (&t.scan.left_px, &t.scan.right_px),
-                _ => (&[], &[]),
+        // every feature's scan window, the one being edited brighter, each with its name
+        for (i, f) in self.features.iter().enumerate() {
+            let roi = Rect::from_two_pos(
+                to_screen(f.cols.0 as f64, f.rows.0 as f64),
+                to_screen(f.cols.1 as f64, f.rows.1 as f64),
+            );
+            let (width, colour) = if i == self.sel {
+                (2.0, Color32::from_rgb(230, 200, 40))
+            } else {
+                (1.0, Color32::from_rgb(150, 135, 70))
             };
-            let step = (left.len() / 120).max(1);
-            for (l, r) in left.iter().step_by(step).zip(right.iter().step_by(step)) {
-                painter.circle_filled(to_screen(l.0, l.1), 1.8, Color32::from_rgb(60, 220, 255));
-                painter.circle_filled(to_screen(r.0, r.1), 1.8, Color32::from_rgb(255, 150, 60));
+            painter.rect_stroke(
+                roi,
+                0.0,
+                Stroke::new(width, colour),
+                egui::StrokeKind::Inside,
+            );
+            text_on_plate(
+                &painter,
+                roi.left_top() + Vec2::new(3.0, 3.0),
+                egui::Align2::LEFT_TOP,
+                &f.name,
+                egui::FontId::proportional(13.0),
+                colour,
+            );
+        }
+        // the selected feature's measured edges, only while they belong to the windows drawn
+        if let Some(m) = self.current() {
+            if let Some(o) = m.outcomes.get(self.sel) {
+                let (left, right): (&[Px], &[Px]) = match o {
+                    Outcome::Diameter(Ok(d)) => (&d.left_px, &d.right_px),
+                    Outcome::Thread(Ok(t)) => (&t.scan.left_px, &t.scan.right_px),
+                    _ => (&[], &[]),
+                };
+                let step = (left.len() / 120).max(1);
+                for (l, r) in left.iter().step_by(step).zip(right.iter().step_by(step)) {
+                    painter.circle_filled(
+                        to_screen(l.0, l.1),
+                        1.8,
+                        Color32::from_rgb(60, 220, 255),
+                    );
+                    painter.circle_filled(
+                        to_screen(r.0, r.1),
+                        1.8,
+                        Color32::from_rgb(255, 150, 60),
+                    );
+                }
             }
         }
         // the zoom box being drawn
@@ -942,7 +920,7 @@ impl App {
         let hint = if self.zoom_box_armed {
             "drag a box to zoom to it    click: zoom in one step    Esc: cancel"
         } else {
-            "drag: scan window    pinch or wheel: zoom    two-finger scroll or right-drag: pan    double-click: fit"
+            "drag: scan window of the selected feature    pinch or wheel: zoom    two-finger scroll or right-drag: pan    double-click: fit"
         };
         let hint_color = if self.zoom_box_armed {
             Color32::from_rgb(80, 180, 255)
@@ -986,13 +964,11 @@ impl App {
     fn inspector(&mut self, ui: &mut egui::Ui) {
         self.recipe_panel(ui);
         ui.separator();
-        ui.horizontal(|ui| {
-            ui.label("Mode");
-            ui.selectable_value(&mut self.mode, Mode::Diameter, "Diameter");
-            ui.selectable_value(&mut self.mode, Mode::Thread, "Thread");
-        });
+        self.features_panel(ui);
         ui.separator();
-        ui.collapsing("Calibration and scan window", |ui| {
+        self.feature_editor(ui);
+        ui.separator();
+        ui.collapsing("Calibration", |ui| {
             ui.horizontal(|ui| {
                 ui.text_edit_singleline(&mut self.cal_path);
                 if ui.button("Load").clicked() {
@@ -1000,54 +976,176 @@ impl App {
                 }
             });
             ui.label(&self.cal_note);
-            let (iw, ih) = self.image_size;
-            ui.horizontal(|ui| {
-                ui.label("rows");
-                ui.add(egui::DragValue::new(&mut self.rows.0).range(0..=ih));
-                ui.add(egui::DragValue::new(&mut self.rows.1).range(0..=ih));
-                ui.label("columns");
-                ui.add(egui::DragValue::new(&mut self.cols.0).range(0..=iw));
-                ui.add(egui::DragValue::new(&mut self.cols.1).range(0..=iw));
-            });
+        });
+    }
+
+    /// The part's verdict and its features, each with its own verdict: click one to edit it.
+    fn features_panel(&mut self, ui: &mut egui::Ui) {
+        let part = self
+            .current()
+            .map(|m| judge_part(&m.outcomes, &self.features));
+        // with one feature its own chip below says the same
+        if let (Some(p), true) = (&part, self.features.len() > 1) {
+            let names: Vec<&str> = p
+                .deciding()
+                .into_iter()
+                .map(|i| self.features[i].name.as_str())
+                .collect();
+            let text = match names.as_slice() {
+                [] => format!("PART {}", p.call.label()),
+                n => format!("PART {}: {}", p.call.label(), n.join(", ")),
+            };
+            big_chip(ui, &text, call_colour(p.call), PART_CHIP);
+        } else if part.is_none() && self.last.is_some() {
+            ui.colored_label(
+                AMBER,
+                "The setup changed since the last measurement. Press Measure.",
+            );
+        }
+        ui.strong("Features");
+        let mut pick = None;
+        egui::Grid::new("features").striped(true).show(ui, |ui| {
+            for (i, f) in self.features.iter().enumerate() {
+                if ui.selectable_label(i == self.sel, &f.name).clicked() {
+                    pick = Some(i);
+                }
+                ui.label(if f.thread_mode {
+                    format!("thread {}", f.thread_size)
+                } else {
+                    format!("diameter {:.4} in", f.nominal_in)
+                });
+                match part.as_ref().and_then(|p| p.features.get(i)) {
+                    Some(j) => ui.colored_label(call_colour(j.call), j.call.label()),
+                    None => ui.label(""),
+                };
+                ui.end_row();
+            }
+        });
+        if let Some(i) = pick {
+            if i != self.sel {
+                // "show anyway" was asked for one feature's untrusted reading, not every one
+                self.show_untrusted = false;
+            }
+            self.sel = i;
+        }
+        ui.horizontal(|ui| {
+            let room = self.features.len() < MAX_FEATURES;
+            let add_diameter = ui.add_enabled(room, egui::Button::new("+ Diameter"));
+            let add_thread = ui.add_enabled(room, egui::Button::new("+ Thread"));
+            if add_diameter.clicked() || add_thread.clicked() {
+                // the new feature starts on the selected one's window, where it can be seen
+                let mut f = Feature {
+                    name: next_feature_name(&self.features),
+                    thread_mode: add_thread.clicked(),
+                    ..self.feature().clone()
+                };
+                if !f.thread_mode {
+                    f.apply_tolerance = false;
+                }
+                f.rows = offset_window(f.rows, self.image_size.1);
+                f.cols = offset_window(f.cols, self.image_size.0);
+                self.recipe_message(
+                    format!(
+                        "added {}: drag on the image to place its scan window",
+                        f.name
+                    ),
+                    false,
+                );
+                self.features.push(f);
+                self.sel = self.features.len() - 1;
+                self.show_untrusted = false;
+            }
+            let removable = self.features.len() > 1;
+            if ui
+                .add_enabled(
+                    removable,
+                    egui::Button::new(format!("Remove {}", self.feature().name)),
+                )
+                .on_disabled_hover_text("A part needs at least one feature")
+                .clicked()
+            {
+                self.features.remove(self.sel);
+                self.sel = self.sel.min(self.features.len() - 1);
+            }
+        });
+    }
+
+    /// The selected feature: its name, type, scan window, tolerance or thread, and its result.
+    fn feature_editor(&mut self, ui: &mut egui::Ui) {
+        let sel = self.sel;
+        let clash = self
+            .features
+            .iter()
+            .enumerate()
+            .any(|(i, g)| i != sel && g.name.eq_ignore_ascii_case(&self.features[sel].name));
+        let (iw, ih) = self.image_size;
+        let f = &mut self.features[sel];
+        ui.horizontal(|ui| {
+            ui.label("Name");
+            ui.add(egui::TextEdit::singleline(&mut f.name).desired_width(140.0));
+            ui.selectable_value(&mut f.thread_mode, false, "Diameter");
+            ui.selectable_value(&mut f.thread_mode, true, "Thread");
+        });
+        if !recipe::valid_name(&f.name) {
+            ui.colored_label(
+                RED,
+                "Name: letters, digits, '.', '-' or '_' only, no spaces",
+            );
+        } else if clash {
+            ui.colored_label(RED, "Another feature already has this name");
+        }
+        ui.horizontal(|ui| {
+            ui.label("scan rows");
+            ui.add(egui::DragValue::new(&mut f.rows.0).range(0..=ih));
+            ui.add(egui::DragValue::new(&mut f.rows.1).range(0..=ih));
+            ui.label("columns");
+            ui.add(egui::DragValue::new(&mut f.cols.0).range(0..=iw));
+            ui.add(egui::DragValue::new(&mut f.cols.1).range(0..=iw));
         });
         ui.separator();
-        match self.mode {
-            Mode::Diameter => self.diameter_panel(ui),
-            Mode::Thread => self.thread_panel(ui),
+        if f.thread_mode {
+            self.thread_panel(ui);
+        } else {
+            self.diameter_panel(ui);
         }
     }
 
-    /// The measurement to show, or why there is none.
-    fn current_result(&self, ui: &mut egui::Ui, hint: &str) -> bool {
+    /// The selected feature's measurement and its judgement, or why there is none.
+    fn current_result(&self, ui: &mut egui::Ui, hint: &str) -> Option<&Outcome> {
         match &self.last {
             None => {
                 ui.label(hint);
-                false
+                None
             }
             Some(m) if !self.is_current(m) => {
                 ui.colored_label(
                     AMBER,
-                    "The mode, scan window, thread or calibration changed since the last measurement. Press Measure.",
+                    "The features or the calibration changed since the last measurement. Press Measure.",
                 );
-                false
+                None
             }
-            Some(_) => true,
+            Some(m) => m.outcomes.get(self.sel),
         }
     }
 
     fn diameter_panel(&mut self, ui: &mut egui::Ui) {
-        ui.checkbox(&mut self.apply_tolerance, "Apply tolerance (PASS / FAIL)");
-        ui.add_enabled_ui(self.apply_tolerance, |ui| self.tolerance_fields(ui));
+        let f = &mut self.features[self.sel];
+        ui.checkbox(&mut f.apply_tolerance, "Apply tolerance (PASS / FAIL)");
+        ui.add_enabled_ui(f.apply_tolerance, |ui| tolerance_fields(ui, f));
         ui.separator();
-        if !self.current_result(ui, "Put the part in the light and press Measure.") {
+        let secs = self
+            .last
+            .as_ref()
+            .map_or(0.0, |m| (m.grab + m.compute).as_secs_f64());
+        let Some(o) = self.current_result(ui, "Put the part in the light and press Measure.")
+        else {
             return;
-        }
-        let Some(m) = &self.last else { return };
-        let j = self.judgement(m);
-        match &m.outcome {
+        };
+        let f = self.feature();
+        let j = judge_feature(o, f);
+        match o {
             Outcome::Diameter(Ok(d)) => {
-                let spec = self.diameter_criteria().spec.flatten();
-                let secs = (m.grab + m.compute).as_secs_f64();
+                let spec = DiameterCriteria::of(f).spec.flatten();
                 let mut show_anyway = self.show_untrusted;
                 show_diameter(ui, d, &j, spec, secs, &mut show_anyway);
                 self.show_untrusted = show_anyway;
@@ -1060,31 +1158,19 @@ impl App {
         }
     }
 
-    fn tolerance_fields(&mut self, ui: &mut egui::Ui) {
-        ui.strong("Tolerance (inches)");
-        egui::Grid::new("spec").show(ui, |ui| {
-            let field = |ui: &mut egui::Ui, label: &str, v: &mut f64| {
-                ui.label(label);
-                ui.add(egui::DragValue::new(v).speed(0.0001).fixed_decimals(4));
-                ui.end_row();
-            };
-            field(ui, "nominal", &mut self.nominal_in);
-            field(ui, "+ upper", &mut self.plus_in);
-            field(ui, "- lower", &mut self.minus_in);
-            field(ui, "guard band", &mut self.guard_in);
-        });
-    }
-
     fn thread_panel(&mut self, ui: &mut egui::Ui) {
+        let f = &mut self.features[self.sel];
         ui.strong("Thread (class 2A limits, editable)");
-        let current = self.catalog[self.chosen].name.clone();
         egui::ComboBox::from_label("size")
-            .selected_text(current)
+            .selected_text(f.thread_size.clone())
             .show_ui(ui, |ui| {
-                for i in 0..self.catalog.len() {
-                    let name = self.catalog[i].name.clone();
-                    if ui.selectable_value(&mut self.chosen, i, name).clicked() {
-                        self.limits_in = LimitsIn::of(&self.catalog[i]);
+                for t in catalog() {
+                    if ui
+                        .selectable_label(t.name == f.thread_size, &t.name)
+                        .clicked()
+                    {
+                        f.thread_size = t.name.clone();
+                        f.limits_in = LimitsIn::of(t);
                     }
                 }
             });
@@ -1094,34 +1180,32 @@ impl App {
                 ui.add(egui::DragValue::new(v).speed(0.0001).fixed_decimals(4));
                 ui.end_row();
             };
-            field(ui, "major max (in)", &mut self.limits_in.major_max);
-            field(ui, "major min (in)", &mut self.limits_in.major_min);
-            field(ui, "minor max (in)", &mut self.limits_in.minor_max);
-            field(ui, "minor min (in)", &mut self.limits_in.minor_min);
-            field(ui, "pitch dia max (in)", &mut self.limits_in.pd_max);
-            field(ui, "pitch dia min (in)", &mut self.limits_in.pd_min);
+            let l = &mut f.limits_in;
+            field(ui, "major max (in)", &mut l.major_max);
+            field(ui, "major min (in)", &mut l.major_min);
+            field(ui, "minor max (in)", &mut l.minor_max);
+            field(ui, "minor min (in)", &mut l.minor_min);
+            field(ui, "pitch dia max (in)", &mut l.pd_max);
+            field(ui, "pitch dia min (in)", &mut l.pd_min);
         });
         ui.separator();
-        if !self.current_result(
+        let secs = self
+            .last
+            .as_ref()
+            .map_or(0.0, |m| (m.grab + m.compute).as_secs_f64());
+        let Some(o) = self.current_result(
             ui,
             "Put the threaded section in the light and press Measure.",
-        ) {
+        ) else {
             return;
-        }
-        let limits = self.limits_mm();
-        let Some(m) = &self.last else { return };
-        let j = self.judgement(m);
-        match &m.outcome {
+        };
+        let f = self.feature();
+        let j = judge_feature(o, f);
+        match o {
             Outcome::Thread(Ok(t)) => {
+                let limits = f.limits_mm();
                 let mut show_anyway = self.show_untrusted;
-                show_thread(
-                    ui,
-                    t,
-                    &j,
-                    &limits,
-                    (m.grab + m.compute).as_secs_f64(),
-                    &mut show_anyway,
-                );
+                show_thread(ui, t, &j, &limits, secs, &mut show_anyway);
                 self.show_untrusted = show_anyway;
             }
             Outcome::Thread(Err(_)) => judgement_block(ui, &j),
@@ -1130,244 +1214,69 @@ impl App {
     }
 }
 
-/// A verdict as a block that fills the panel width, readable from arm's length.
-fn big_chip(ui: &mut egui::Ui, text: &str, colour: Color32) {
-    egui::Frame::new()
-        .fill(colour)
-        .corner_radius(6.0)
-        .inner_margin(10.0)
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.vertical_centered(|ui| {
-                ui.label(
-                    RichText::new(text)
-                        .size(30.0)
-                        .strong()
-                        .color(Color32::WHITE),
-                );
-            });
-        });
-}
-
-/// The call as a big chip (none for a plain reading) and the reasons under it.
-fn judgement_block(ui: &mut egui::Ui, j: &Judgement) {
-    let colour = match j.call {
-        Call::Pass => GREEN,
-        Call::Warn => AMBER,
-        Call::Fail => RED,
-        Call::NoVerdict | Call::NoMeasurement | Call::NoTolerance => GREY,
-    };
-    if j.call != Call::NoTolerance {
-        big_chip(ui, j.call.label(), colour);
-    }
-    let text = if j.call == Call::Fail { RED } else { AMBER };
-    // the code is what the robot link and the log report, so the operator can match them
-    for why in &j.reasons {
-        ui.horizontal_wrapped(|ui| {
-            ui.colored_label(text, why.to_string());
-            ui.label(RichText::new(why.code()).small().color(GREY));
-        });
-    }
-}
-
-fn show_diameter(
-    ui: &mut egui::Ui,
-    d: &Diameter,
-    j: &Judgement,
-    // the valid tolerance applied, for the deviation line
-    spec: Option<Spec>,
-    secs: f64,
-    show_anyway: &mut bool,
-) {
-    let inches = d.diameter_mm / MM_PER_IN;
-    // a judgement carries values only for a reading that can be believed
-    if !j.values.is_empty() {
-        ui.label(RichText::new(format!("{inches:.5} in")).size(40.0).strong());
-        ui.label(format!("{:.4} mm", d.diameter_mm));
-        judgement_block(ui, j);
-        if let Some(spec) = spec {
-            let dev = spec.deviation(inches);
-            let arrow = if dev >= 0.0 { "▲" } else { "▼" };
-            let (lo, hi) = spec.limits();
-            ui.label(format!(
-                "{arrow} {:+.1} µm from nominal   (limits {lo:.4} to {hi:.4} in)",
-                dev * MM_PER_IN * 1000.0
-            ));
-        }
-    } else {
-        judgement_block(ui, j);
-        ui.checkbox(show_anyway, "show the reading anyway (not trusted)");
-        if *show_anyway {
-            ui.label(
-                RichText::new(format!("{inches:.5} in  (NOT TRUSTED)"))
-                    .size(24.0)
-                    .color(GREY),
-            );
-        }
-    }
-    ui.separator();
-    egui::Grid::new("diameter details").show(ui, |ui| {
-        let row = |ui: &mut egui::Ui, k: &str, v: String| {
-            ui.label(k);
-            ui.label(v);
+fn tolerance_fields(ui: &mut egui::Ui, f: &mut Feature) {
+    ui.strong("Tolerance (inches)");
+    egui::Grid::new("spec").show(ui, |ui| {
+        let field = |ui: &mut egui::Ui, label: &str, v: &mut f64| {
+            ui.label(label);
+            ui.add(egui::DragValue::new(v).speed(0.0001).fixed_decimals(4));
             ui.end_row();
         };
-        row(
-            ui,
-            "rows measured",
-            format!("{} ({} skipped)", d.rows_used, d.rows_skipped),
-        );
-        row(
-            ui,
-            "spread between rows",
-            format!("{:.2} µm", d.row_sd_mm * 1000.0),
-        );
-        row(ui, "taper", format!("{:+.4} mm per mm", d.taper));
-        row(ui, "tilt", format!("{:+.2}°", d.tilt_deg));
-        row(
-            ui,
-            "light balance",
-            d.illumination_imbalance
-                .map_or("not judged".to_string(), |i| format!("{:+.1} %", i * 200.0)),
-        );
-        row(ui, "time", format!("{secs:.2} s"));
+        field(ui, "nominal", &mut f.nominal_in);
+        field(ui, "+ upper", &mut f.plus_in);
+        field(ui, "- lower", &mut f.minus_in);
+        field(ui, "guard band", &mut f.guard_in);
     });
 }
 
-fn defect_text(d: &Defect) -> String {
-    match d {
-        Defect::Missing => "broken / missing".into(),
-        Defect::LowCrest { short_mm } => format!("crest low {short_mm:.2} mm"),
-        Defect::ShallowRoot { high_mm } => format!("root shallow {high_mm:.2} mm"),
-        Defect::Shifted { offset_mm } => format!("shifted {offset_mm:+.2} mm"),
-        Defect::Narrow { width_mm } => format!("narrow {width_mm:.2} mm"),
-        Defect::Wide { width_mm: Some(w) } => format!("wide {w:.2} mm"),
-        Defect::Wide { width_mm: None } => "wide".into(),
-        Defect::BadFlank {
-            falling,
-            half_angle_deg,
-        } => format!(
-            "{} flank {half_angle_deg:.0}°",
-            if *falling { "lower" } else { "upper" }
-        ),
-        Defect::NoFlank { falling } => format!(
-            "{} flank not measurable",
-            if *falling { "lower" } else { "upper" }
-        ),
+/// Why a measurement cannot start now (checked before anything is marked busy).
+fn measure_refusal(
+    calibrated: bool,
+    connected: bool,
+    busy: bool,
+    recipe: &Recipe,
+) -> Result<(), String> {
+    if !calibrated {
+        return Err("load a calibration first".into());
+    }
+    if !connected {
+        return Err("connect the camera first".into());
+    }
+    if busy {
+        return Err("a measurement is already running".into());
+    }
+    recipe.name_problem().map_or(Ok(()), Err)
+}
+
+/// The recipe name to log with a measurement: the name if the setup is still that recipe as
+/// saved, marked "(edited)" if it was changed since, empty if there is none.
+fn logged_name(name: &str, saved: Option<&Recipe>, current: &Recipe) -> String {
+    match saved {
+        Some(r) if !name.is_empty() && r.features != current.features => {
+            format!("{name} (edited)")
+        }
+        _ => name.to_string(),
     }
 }
 
-fn fit_label(ui: &mut egui::Ui, what: &str, d_mm: f64, lo: f64, hi: f64) {
-    let (text, colour) = match fit_range(d_mm, lo, hi) {
-        Fit::Within => ("within", GREEN),
-        Fit::Below => ("BELOW MIN", RED),
-        Fit::Above => ("ABOVE MAX", RED),
-        Fit::Invalid => ("LIMITS NOT VALID", GREY),
-    };
-    ui.horizontal(|ui| {
-        ui.label(format!(
-            "{what}: {:.4} in  ({:.4} to {:.4})",
-            d_mm / MM_PER_IN,
-            lo / MM_PER_IN,
-            hi / MM_PER_IN
-        ));
-        ui.colored_label(colour, text);
-    });
+/// A copy of the scan range `(lo, hi)` moved by a sixth of the image size `max`, back the other
+/// way if it would leave the image, so a new feature's window does not hide under the one it
+/// was copied from.
+fn offset_window((lo, hi): (usize, usize), max: usize) -> (usize, usize) {
+    let step = max / 6;
+    if hi + step <= max {
+        (lo + step, hi + step)
+    } else {
+        (lo.saturating_sub(step), hi.saturating_sub(step))
+    }
 }
 
-fn show_thread(
-    ui: &mut egui::Ui,
-    t: &ThreadOutcome,
-    j: &Judgement,
-    lim: &ThreadLimits,
-    secs: f64,
-    show_anyway: &mut bool,
-) {
-    judgement_block(ui, j);
-    ui.separator();
-    if !assess_scan(&t.scan).is_empty() {
-        ui.checkbox(show_anyway, "show the numbers anyway (not trusted)");
-        if !*show_anyway {
-            return;
-        }
-        ui.colored_label(
-            GREY,
-            "NOT TRUSTED: the readings below were taken in poor conditions",
-        );
-    }
-    if let Ok(rep) = &t.teeth {
-        ui.strong("Diameters against the limits");
-        fit_label(
-            ui,
-            "major (crest)",
-            2.0 * rep.reference_crest_r_mm,
-            lim.major_min_mm,
-            lim.major_max_mm,
-        );
-        fit_label(
-            ui,
-            "minor (root)",
-            2.0 * rep.reference_root_r_mm,
-            lim.minor_min_mm,
-            lim.minor_max_mm,
-        );
-        ui.separator();
-        ui.strong("Teeth (side, number from the top)");
-        egui::Grid::new("teeth").striped(true).show(ui, |ui| {
-            for h in ["", "crest Ø in", "upper °", "lower °", "verdict"] {
-                ui.strong(h);
-            }
-            ui.end_row();
-            for tooth in &rep.teeth {
-                let side = if tooth.side == Side::Left { "L" } else { "R" };
-                ui.label(format!("{side}{}", tooth.index));
-                ui.label(format!("{:.4}", 2.0 * tooth.crest_r_mm / MM_PER_IN));
-                let ang = |a: Option<f64>| a.map_or("-".to_string(), |a| format!("{a:.0}"));
-                ui.label(ang(tooth.rise_half_angle_deg));
-                ui.label(ang(tooth.fall_half_angle_deg));
-                if tooth.defects.is_empty() {
-                    ui.colored_label(GREEN, "ok");
-                } else {
-                    let text = tooth
-                        .defects
-                        .iter()
-                        .map(defect_text)
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    ui.colored_label(RED, text);
-                }
-                ui.end_row();
-            }
-        });
-        ui.separator();
-    }
-    ui.strong("Whole-thread fit");
-    match &t.fit {
-        Ok(f) => {
-            ui.label(format!(
-                "pitch diameter {:.5} in   major {:.5} in   minor {:.5} in",
-                f.pd_mm / MM_PER_IN,
-                f.major_mm / MM_PER_IN,
-                f.minor_mm / MM_PER_IN
-            ));
-            fit_label(ui, "pitch diameter", f.pd_mm, lim.pd_min_mm, lim.pd_max_mm);
-            ui.label(format!("pitch {:.4} mm = {:.3} TPI", f.pitch_mm, f.tpi));
-            ui.label(format!(
-                "flank half angles: left {:.1}° / {:.1}°, right {:.1}° / {:.1}°",
-                f.left_flank.rise_half_angle_deg,
-                f.left_flank.fall_half_angle_deg,
-                f.right_flank.rise_half_angle_deg,
-                f.right_flank.fall_half_angle_deg
-            ));
-        }
-        Err(e) => {
-            ui.colored_label(
-                AMBER,
-                format!("The thread is too damaged or too short to fit as a whole: {e}"),
-            );
-        }
-    }
-    ui.label(format!("time {secs:.2} s"));
+/// The first of F1, F2, ... that no feature uses yet.
+fn next_feature_name(features: &[Feature]) -> String {
+    (1..)
+        .map(|n| format!("F{n}"))
+        .find(|n| !features.iter().any(|f| f.name.eq_ignore_ascii_case(n)))
+        .expect("an unused name exists")
 }
 
 /// Text on a dark translucent plate, so it stays readable over the bright backlight.
@@ -1463,5 +1372,67 @@ impl eframe::App for App {
 
     fn on_exit(&mut self) {
         let _ = self.cmds.send(Cmd::Quit);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_new_window_moves_off_the_one_it_copies_and_stays_in_the_image() {
+        // 2048 rows: a sixth is 341
+        assert_eq!(offset_window((900, 1250), 2048), (1241, 1591));
+        assert_eq!(offset_window((1700, 2000), 2048), (1359, 1659));
+        assert_eq!(offset_window((100, 2040), 2048), (0, 1699));
+    }
+
+    #[test]
+    fn a_refused_measurement_says_why_and_a_bad_name_blocks_it() {
+        let ok = Recipe::default();
+        assert_eq!(measure_refusal(true, true, false, &ok), Ok(()));
+        assert_eq!(
+            measure_refusal(false, true, false, &ok),
+            Err("load a calibration first".into())
+        );
+        assert_eq!(
+            measure_refusal(true, false, false, &ok),
+            Err("connect the camera first".into())
+        );
+        assert_eq!(
+            measure_refusal(true, true, true, &ok),
+            Err("a measurement is already running".into())
+        );
+        let mut twins = Recipe::default();
+        twins.features.push(Feature::default());
+        assert_eq!(
+            measure_refusal(true, true, false, &twins),
+            Err("two features are named F1".into())
+        );
+    }
+
+    #[test]
+    fn an_edited_recipe_is_logged_as_edited() {
+        let saved = Recipe::default();
+        let mut edited = saved.clone();
+        edited.features[0].nominal_in = 0.25;
+        assert_eq!(logged_name("BOLT", Some(&saved), &saved), "BOLT");
+        assert_eq!(logged_name("BOLT", Some(&saved), &edited), "BOLT (edited)");
+        assert_eq!(logged_name("", None, &edited), "");
+    }
+
+    #[test]
+    fn new_features_get_the_first_free_name() {
+        let named = |n: &[&str]| -> Vec<Feature> {
+            n.iter()
+                .map(|n| Feature {
+                    name: n.to_string(),
+                    ..Feature::default()
+                })
+                .collect()
+        };
+        assert_eq!(next_feature_name(&named(&["F1"])), "F2");
+        assert_eq!(next_feature_name(&named(&["F1", "f2", "SHANK"])), "F3");
+        assert_eq!(next_feature_name(&named(&["THREAD"])), "F1");
     }
 }

@@ -3,6 +3,7 @@
 //! plus one shared slot that holds only the newest live frame (a slow window drops frames
 //! instead of queueing 5 MB each).
 
+use crate::recipe::Recipe;
 use camera::pylon::PylonCamera;
 use camera::{Camera, RetryPolicy};
 use metrology_core::diameter::{
@@ -23,13 +24,23 @@ pub enum Mode {
     Thread,
 }
 
-/// What one measurement was asked to do; kept with its result so a result can be recognised as
-/// belonging to settings that have since changed.
-#[derive(Clone)]
-pub struct Job {
+/// What one feature of a measurement was asked to do.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FeatureJob {
     pub mode: Mode,
     pub window: DiameterWindow,
     pub tpi: f64,
+}
+
+/// What one measurement was asked to do: every feature, on the same averaged image. Kept with
+/// its result so a result can be recognised as belonging to settings that have since changed,
+/// and judged and logged against the recipe as it was when asked (`recipe`, a snapshot), never
+/// against edits made while the camera was grabbing.
+#[derive(Clone)]
+pub struct Job {
+    pub features: Vec<FeatureJob>,
+    pub recipe: Recipe,
+    pub recipe_name: String,
     pub calibration: Arc<FieldMap>,
 }
 
@@ -70,7 +81,8 @@ pub enum Outcome {
 
 pub struct Measured {
     pub job: Job,
-    pub outcome: Outcome,
+    /// One per feature of the job, in its order.
+    pub outcomes: Vec<Outcome>,
     pub grab: Duration,
     pub compute: Duration,
 }
@@ -130,8 +142,14 @@ pub fn live_frame(pixels: &[u8], width: usize, height: usize, full: bool) -> Fra
     }
 }
 
-fn run_job(job: &Job, img: &ImageView) -> Outcome {
-    let map = &job.calibration;
+fn run_job(job: &Job, img: &ImageView) -> Vec<Outcome> {
+    job.features
+        .iter()
+        .map(|f| run_feature(f, &job.calibration, img))
+        .collect()
+}
+
+fn run_feature(job: &FeatureJob, map: &FieldMap, img: &ImageView) -> Outcome {
     let to_mm = |x: f64, y: f64| map.to_mm(x, y);
     match job.mode {
         Mode::Diameter => Outcome::Diameter(measure_diameter(img, &to_mm, job.window)),
@@ -202,7 +220,7 @@ pub fn spawn(
                                 let t1 = Instant::now();
                                 match ImageView::new(m.width, m.height, &m.pixels) {
                                     Some(img) => {
-                                        let outcome = run_job(&job, &img);
+                                        let outcomes = run_job(&job, &img);
                                         let frame = Frame8 {
                                             width: m.width,
                                             height: m.height,
@@ -211,7 +229,7 @@ pub fn spawn(
                                         };
                                         let measured = Measured {
                                             job,
-                                            outcome,
+                                            outcomes,
                                             grab,
                                             compute: t1.elapsed(),
                                         };

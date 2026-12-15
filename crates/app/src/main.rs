@@ -4,6 +4,7 @@ mod app;
 mod judge;
 mod log;
 mod recipe;
+mod results;
 mod settings;
 mod view;
 mod worker;

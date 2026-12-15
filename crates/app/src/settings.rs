@@ -56,23 +56,30 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::recipe::Feature;
 
     #[test]
     fn round_trips_every_field() {
-        let mut recipe = Recipe::from_size("#10-24");
-        recipe.rows = (1060, 1300);
-        recipe.cols = (700, 1700);
-        recipe.nominal_in = 0.4991;
-        recipe.plus_in = 0.0003;
-        recipe.minus_in = 0.0002;
-        recipe.guard_in = 0.0001;
-        recipe.thread_mode = true;
-        recipe.apply_tolerance = true;
-        recipe.limits_in.pd_min = 0.1601;
+        let mut thread = Feature::with_size("THREAD", "#10-24");
+        thread.rows = (1060, 1300);
+        thread.cols = (700, 1700);
+        thread.thread_mode = true;
+        thread.limits_in.pd_min = 0.1601;
+        let shank = Feature {
+            name: "SHANK".into(),
+            nominal_in: 0.4991,
+            plus_in: 0.0003,
+            minus_in: 0.0002,
+            guard_in: 0.0001,
+            apply_tolerance: true,
+            ..Feature::default()
+        };
         let s = Settings {
             cal_path: "C:\\cal files\\a b.txt".into(),
             recipe_name: "BOLT-10-24".into(),
-            recipe,
+            recipe: Recipe {
+                features: vec![thread, shank],
+            },
         };
         assert_eq!(Settings::from_text(&s.to_text()), s);
     }
@@ -80,38 +87,64 @@ mod tests {
     #[test]
     fn damaged_lines_keep_the_defaults() {
         let d = Settings::default();
-        let text = "rows=500 100\ncols=a b\nnominal=NaN\nplus=-1\nguard=inf\nbogus\nunknown=1\ncal=\nrecipe=a b\nsize=1/2-99\n";
+        let text = "rows=500 100
+cols=a b
+nominal=NaN
+plus=-1
+guard=inf
+bogus
+unknown=1
+cal=
+recipe=a b
+size=1/2-99
+";
         assert_eq!(Settings::from_text(text), d);
         assert_eq!(Settings::from_text(""), d);
     }
 
     #[test]
     fn a_file_saved_before_recipes_still_loads() {
-        // the exact text the previous version wrote
-        let old = "cal=captures/calibration.txt\nrows=900 1250\ncols=686 1683\nnominal=0.4991\nplus=0.0003\nminus=0.0003\nguard=0.0\nsize=1/4-20\nthread_mode=true\ntolerance=true\n";
+        // the exact text the version before recipes wrote
+        let old = "cal=captures/calibration.txt
+rows=900 1250
+cols=686 1683
+nominal=0.4991
+plus=0.0003
+minus=0.0003
+guard=0.0
+size=1/4-20
+thread_mode=true
+tolerance=true
+";
         let s = Settings::from_text(old);
-        assert_eq!(s.recipe.rows, (900, 1250));
-        assert_eq!(s.recipe.nominal_in, 0.4991);
-        assert_eq!(s.recipe.thread_size, "1/4-20");
+        assert_eq!(s.recipe.features.len(), 1);
+        let f = &s.recipe.features[0];
+        assert_eq!(f.name, "F1");
+        assert_eq!(f.rows, (900, 1250));
+        assert_eq!(f.nominal_in, 0.4991);
+        assert_eq!(f.thread_size, "1/4-20");
         // no limits were saved then: the size's catalogue limits apply
-        assert_eq!(s.recipe.limits_in, Recipe::from_size("1/4-20").limits_in);
-        assert!(s.recipe.thread_mode && s.recipe.apply_tolerance);
+        assert_eq!(f.limits_in, Feature::with_size("x", "1/4-20").limits_in);
+        assert!(f.thread_mode && f.apply_tolerance);
         assert_eq!(s.recipe_name, "");
+        assert_eq!(s.cal_path, "captures/calibration.txt");
     }
 
     #[test]
     fn tolerance_is_off_unless_saved_on() {
-        assert!(!Settings::default().recipe.apply_tolerance);
-        assert!(!Settings::from_text("nominal=0.25\n").recipe.apply_tolerance);
-        assert!(
-            Settings::from_text("tolerance=true\n")
-                .recipe
-                .apply_tolerance
-        );
-        assert!(
-            !Settings::from_text("tolerance=yes\n")
-                .recipe
-                .apply_tolerance
-        );
+        let first = |t: &str| Settings::from_text(t).recipe.features[0].apply_tolerance;
+        assert!(!Settings::default().recipe.features[0].apply_tolerance);
+        assert!(!first(
+            "nominal=0.25
+"
+        ));
+        assert!(first(
+            "tolerance=true
+"
+        ));
+        assert!(!first(
+            "tolerance=yes
+"
+        ));
     }
 }

@@ -1,4 +1,5 @@
-//! The one place a measurement becomes a verdict. The screen, `measurements.csv` and the robot
+//! The one place a measurement becomes a verdict: each feature against its own settings, and
+//! the part as the worst of its features. The screen, `measurements.csv` and the robot
 //! link all show what this returns, so they can never disagree about a part.
 //!
 //! A `Judgement` is the call (PASS, WARN, FAIL, NO VERDICT, NO MEASUREMENT or, for a diameter
@@ -6,6 +7,7 @@
 //! for machines and a sentence for the operator) and the key values in inches. Values are only
 //! given for a reading that can be believed: an untrusted reading has reasons and no numbers.
 
+use crate::recipe::Feature;
 use crate::worker::{Outcome, ThreadOutcome};
 use metrology_core::diameter::{Diameter, DiameterError, EdgeScan};
 use metrology_core::thread_standard::{ThreadLimits, MM_PER_IN};
@@ -29,6 +31,20 @@ pub enum Call {
 }
 
 impl Call {
+    /// How strongly this call decides a part, lowest first. Anything that could not be judged
+    /// outranks a failure (as in a thread's own verdict: the failure may be an artefact of the
+    /// same bad image), a failure outranks a feature not judged at all, and that outranks a pass.
+    fn rank(self) -> u8 {
+        match self {
+            Call::Pass => 0,
+            Call::Warn => 1,
+            Call::NoTolerance => 2,
+            Call::Fail => 3,
+            Call::NoVerdict => 4,
+            Call::NoMeasurement => 5,
+        }
+    }
+
     /// What the operator and the log see.
     pub fn label(self) -> &'static str {
         match self {
@@ -123,14 +139,68 @@ pub struct DiameterCriteria {
     pub guard_in: f64,
 }
 
-/// Judge any measurement: the diameter criteria apply to a diameter, the limits to a thread.
-pub fn judge(outcome: &Outcome, dia: &DiameterCriteria, limits: &ThreadLimits) -> Judgement {
+impl DiameterCriteria {
+    pub fn of(f: &Feature) -> DiameterCriteria {
+        DiameterCriteria {
+            spec: f
+                .apply_tolerance
+                .then(|| Spec::new(f.nominal_in, f.plus_in, f.minus_in)),
+            guard_in: f.guard_in,
+        }
+    }
+}
+
+/// Judge one feature's measurement against the feature's own settings.
+pub fn judge_feature(outcome: &Outcome, f: &Feature) -> Judgement {
     match outcome {
-        Outcome::Diameter(Ok(d)) => judge_diameter(d, dia),
+        Outcome::Diameter(Ok(d)) => judge_diameter(d, &DiameterCriteria::of(f)),
         Outcome::Diameter(Err(e)) | Outcome::Thread(Err(e)) => {
             Judgement::nothing(Call::NoMeasurement, Why::Scan(e.clone()))
         }
-        Outcome::Thread(Ok(t)) => judge_thread_outcome(t, limits),
+        Outcome::Thread(Ok(t)) => judge_thread_outcome(t, &f.limits_mm()),
+    }
+}
+
+/// A whole part: each feature's judgement, in the recipe's order, and the part's call.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PartJudgement {
+    pub call: Call,
+    pub features: Vec<Judgement>,
+}
+
+impl PartJudgement {
+    /// The features whose call is the part's, i.e. the ones that decided it (none for a pass).
+    pub fn deciding(&self) -> Vec<usize> {
+        if self.call == Call::Pass {
+            return Vec::new();
+        }
+        (0..self.features.len())
+            .filter(|&i| self.features[i].call == self.call)
+            .collect()
+    }
+}
+
+/// Judge a part: each outcome against its feature (paired in order), the part's call the worst
+/// of theirs (see `Call::rank`). Outcomes and features of different lengths, or none at all,
+/// mean the result does not belong to this recipe: NO MEASUREMENT.
+pub fn judge_part(outcomes: &[Outcome], features: &[Feature]) -> PartJudgement {
+    let judged: Vec<Judgement> = outcomes
+        .iter()
+        .zip(features)
+        .map(|(o, f)| judge_feature(o, f))
+        .collect();
+    let call = if judged.is_empty() || outcomes.len() != features.len() {
+        Call::NoMeasurement
+    } else {
+        judged
+            .iter()
+            .map(|j| j.call)
+            .max_by_key(|c| c.rank())
+            .expect("not empty")
+    };
+    PartJudgement {
+        call,
+        features: judged,
     }
 }
 
@@ -343,8 +413,7 @@ mod tests {
             used: 0,
             skipped: 400,
         }));
-        let limits = ThreadLimits::unified_2a("1/2-13", 0.5, 13.0);
-        let j = judge(&out, &on(half_inch()), &limits);
+        let j = judge_feature(&out, &Feature::default());
         assert_eq!(j.call, Call::NoMeasurement);
         assert_eq!(codes(&j).join(","), "NO_PART");
         assert_eq!(j.notes(), "no part found in the scan window");
@@ -430,5 +499,95 @@ mod tests {
         assert_eq!(j.call, Call::NoVerdict);
         assert_eq!(codes(&j).join(","), "LIGHT_NOT_JUDGED");
         assert!(j.values.is_empty());
+    }
+
+    fn pin_feature(name: &str, tolerance: bool) -> Feature {
+        Feature {
+            name: name.into(),
+            nominal_in: 0.5,
+            plus_in: 0.0005,
+            minus_in: 0.0005,
+            apply_tolerance: tolerance,
+            ..Feature::default()
+        }
+    }
+
+    fn read(inches: f64) -> Outcome {
+        Outcome::Diameter(Ok(pin(inches, Some(0.0))))
+    }
+
+    #[test]
+    fn a_part_takes_the_worst_call_of_its_features() {
+        let (a, b) = (pin_feature("A", true), pin_feature("B", true));
+        let off = pin_feature("C", false);
+        let empty = || {
+            Outcome::Diameter(Err(DiameterError::TooFewRows {
+                used: 0,
+                skipped: 100,
+            }))
+        };
+        let uneven = Outcome::Diameter(Ok(pin(0.5, Some(0.05))));
+        let call = |o: &[Outcome], f: &[Feature]| judge_part(o, f).call;
+        let ab = [a.clone(), b.clone()];
+        assert_eq!(call(&[read(0.5), read(0.5001)], &ab), Call::Pass);
+        assert_eq!(call(&[read(0.5), read(0.50045)], &ab), Call::Warn);
+        assert_eq!(call(&[read(0.5006), read(0.5)], &ab), Call::Fail);
+        // a feature read without a tolerance keeps the part from passing, not from failing
+        assert_eq!(
+            call(&[read(0.5), read(0.5)], &[a.clone(), off.clone()]),
+            Call::NoTolerance
+        );
+        assert_eq!(
+            call(&[read(0.5006), read(0.5)], &[a.clone(), off]),
+            Call::Fail
+        );
+        // an untrusted or missing feature outranks a failure
+        assert_eq!(call(&[read(0.5006), uneven], &ab), Call::NoVerdict);
+        assert_eq!(call(&[read(0.5006), empty()], &ab), Call::NoMeasurement);
+    }
+
+    #[test]
+    fn each_features_judgement_is_kept_in_recipe_order() {
+        let f = [pin_feature("A", true), pin_feature("B", true)];
+        let p = judge_part(&[read(0.5), read(0.4994)], &f);
+        assert_eq!(p.call, Call::Fail);
+        assert_eq!(p.features.len(), 2);
+        assert_eq!(
+            (p.features[0].call, p.features[1].call),
+            (Call::Pass, Call::Fail)
+        );
+        assert_eq!(codes(&p.features[1]), vec!["UNDERSIZE"]);
+        assert_eq!(p.deciding(), vec![1]);
+        let all = judge_part(&[read(0.5006), read(0.4994)], &f);
+        assert_eq!(all.deciding(), vec![0, 1]);
+        assert!(judge_part(&[read(0.5), read(0.5)], &f)
+            .deciding()
+            .is_empty());
+    }
+
+    #[test]
+    fn a_result_that_does_not_fit_the_recipe_is_no_measurement() {
+        let f = [pin_feature("A", true), pin_feature("B", true)];
+        assert_eq!(judge_part(&[read(0.5)], &f).call, Call::NoMeasurement);
+        assert_eq!(judge_part(&[], &[]).call, Call::NoMeasurement);
+    }
+
+    #[test]
+    fn a_thread_feature_is_judged_against_its_own_limits() {
+        let f = Feature::with_size("T", "1/4-20");
+        let l = f.limits_mm();
+        assert_eq!(l.name, "1/4-20");
+        let pd = 0.5 * (l.pd_min_mm + l.pd_max_mm);
+        let crest = 0.5 * (l.major_min_mm + l.major_max_mm);
+        let root = 0.5 * (l.minor_min_mm + l.minor_max_mm);
+        let mut rep = report(vec![]);
+        (rep.reference_crest_r_mm, rep.reference_root_r_mm) = (crest / 2.0, root / 2.0);
+        let j = judge_thread(&l, &scan(Some(0.0)), Ok((pd, l.pitch_mm)), Ok(&rep));
+        assert_eq!(j.call, Call::Pass);
+        // the same thread against 1/2-13 limits is the wrong size
+        let other = Feature::with_size("T", "1/2-13").limits_mm();
+        let j = judge_thread(&other, &scan(Some(0.0)), Ok((pd, l.pitch_mm)), Ok(&rep));
+        assert_eq!(j.call, Call::NoVerdict);
+        assert!(codes(&j).contains(&"WRONG_PITCH"), "{:?}", codes(&j));
     }
 }
