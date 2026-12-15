@@ -8,11 +8,12 @@
 //! what the verdicts are, and this file (with `results`) only shows that. A reading that cannot be believed shows no verdict and no
 //! number (unless the user asks to see it, and then it is marked as not trusted).
 
+use crate::drawing::{self, Callout, Found};
 use crate::judge::{judge_feature, judge_part, DiameterCriteria};
 use crate::recipe::{self, catalog, Feature, LimitsIn, Recipe, MAX_FEATURES};
 use crate::results::{
-    big_chip, call_colour, judgement_block, show_diameter, show_thread, AMBER, GREEN, PART_CHIP,
-    RED,
+    big_chip, call_colour, judgement_block, show_diameter, show_thread, AMBER, GREEN, GREY,
+    PART_CHIP, RED,
 };
 use crate::settings::Settings;
 use crate::view::{self, View};
@@ -74,6 +75,14 @@ pub struct App {
     /// (whose scan window a left-drag draws).
     features: Vec<Feature>,
     sel: usize,
+    /// The drawing's path, the callouts found in it, and the last drawing message (and
+    /// whether it reports a failure).
+    drawing_path: String,
+    drawing: Vec<Found>,
+    drawing_note: String,
+    drawing_failed: bool,
+    /// Open the drawing section on the next frame (a drawing was just loaded or dropped).
+    drawing_reveal: bool,
     show_untrusted: bool,
     /// The recipe last loaded or saved, and its contents then (to show unsaved edits).
     recipe_name: String,
@@ -137,6 +146,11 @@ impl App {
             zoom_drag: None,
             features: Vec::new(),
             sel: 0,
+            drawing_path: String::new(),
+            drawing: Vec::new(),
+            drawing_note: String::new(),
+            drawing_failed: false,
+            drawing_reveal: false,
             show_untrusted: false,
             recipe_entry: String::new(),
             recipe_saved: None,
@@ -966,6 +980,8 @@ impl App {
         ui.separator();
         self.features_panel(ui);
         ui.separator();
+        self.drawing_panel(ui);
+        ui.separator();
         self.feature_editor(ui);
         ui.separator();
         ui.collapsing("Calibration", |ui| {
@@ -1068,6 +1084,123 @@ impl App {
                 self.sel = self.sel.min(self.features.len() - 1);
             }
         });
+    }
+
+    fn load_drawing(&mut self) {
+        self.drawing_reveal = true;
+        let path = std::path::PathBuf::from(self.drawing_path.trim().trim_matches('"'));
+        match drawing::pdf_text(&path) {
+            Ok(text) => {
+                self.drawing = drawing::callouts(&text);
+                (self.drawing_note, self.drawing_failed) = match self.drawing.len() {
+                    0 => (
+                        "No tolerances found. The PDF may hold its text as lines (a scan, or fonts exported as geometry): export it again with text kept as text.".into(),
+                        true,
+                    ),
+                    n => (
+                        format!("{n} callouts found: pick which one fills which feature"),
+                        false,
+                    ),
+                };
+            }
+            Err(e) => {
+                self.drawing.clear();
+                (self.drawing_note, self.drawing_failed) = (e, true);
+            }
+        }
+    }
+
+    /// Tolerances from a drawing: load a CAD PDF, then use a callout for the selected feature or
+    /// as a new feature. Nothing is applied until the operator picks it.
+    fn drawing_panel(&mut self, ui: &mut egui::Ui) {
+        let mut pick: Option<(usize, bool)> = None;
+        let reveal = std::mem::take(&mut self.drawing_reveal);
+        egui::CollapsingHeader::new("Drawing: take tolerances from a PDF")
+            .open(reveal.then_some(true))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.drawing_path)
+                            .hint_text("drop a PDF on the window or paste its path")
+                            .desired_width(260.0),
+                    );
+                    if ui.button("Load").clicked() {
+                        self.load_drawing();
+                    }
+                });
+                if !self.drawing_note.is_empty() {
+                    let colour = if self.drawing_failed { RED } else { GREEN };
+                    ui.colored_label(colour, &self.drawing_note);
+                }
+                let f = self.feature();
+                let room = self.features.len() < MAX_FEATURES;
+                egui::ScrollArea::vertical()
+                    .id_salt("callouts")
+                    .max_height(220.0)
+                    .show(ui, |ui| {
+                        for (i, found) in self.drawing.iter().enumerate() {
+                            let usable = !matches!(found.callout, Callout::UnsupportedThread);
+                            let is_thread = matches!(found.callout, Callout::Thread { .. });
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new(&found.text).monospace().strong());
+                                ui.label(RichText::new(found.callout.kind()).small().color(GREY));
+                            });
+                            ui.horizontal(|ui| {
+                                let fits = usable && is_thread == f.thread_mode;
+                                if ui
+                                    .add_enabled(
+                                        fits,
+                                        egui::Button::new(format!("Use for {}", f.name)),
+                                    )
+                                    .on_disabled_hover_text(if !usable {
+                                        "The app has no limits for this thread"
+                                    } else if is_thread {
+                                        "Select a thread feature first"
+                                    } else {
+                                        "Select a diameter feature first"
+                                    })
+                                    .clicked()
+                                {
+                                    pick = Some((i, false));
+                                }
+                                if ui
+                                    .add_enabled(room && usable, egui::Button::new("+ New feature"))
+                                    .clicked()
+                                {
+                                    pick = Some((i, true));
+                                }
+                            });
+                            ui.add_space(4.0);
+                        }
+                    });
+            });
+        let Some((i, new)) = pick else { return };
+        let callout = self.drawing[i].callout.clone();
+        if new {
+            let mut f = Feature {
+                name: next_feature_name(&self.features),
+                thread_mode: matches!(callout, Callout::Thread { .. }),
+                ..self.feature().clone()
+            };
+            f.rows = offset_window(f.rows, self.image_size.1);
+            f.cols = offset_window(f.cols, self.image_size.0);
+            match drawing::apply(&callout, &mut f) {
+                Ok(note) => {
+                    self.features.push(f);
+                    self.sel = self.features.len() - 1;
+                    self.show_untrusted = false;
+                    let note = format!("{note}; drag on the image to place its scan window");
+                    (self.drawing_note, self.drawing_failed) = (note, false);
+                }
+                Err(e) => (self.drawing_note, self.drawing_failed) = (e, true),
+            }
+        } else {
+            let sel = self.sel;
+            match drawing::apply(&callout, &mut self.features[sel]) {
+                Ok(note) => (self.drawing_note, self.drawing_failed) = (note, false),
+                Err(e) => (self.drawing_note, self.drawing_failed) = (e, true),
+            }
+        }
     }
 
     /// The selected feature: its name, type, scan window, tolerance or thread, and its result.
@@ -1351,6 +1484,28 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.drain_events(&ctx);
+        // a PDF dropped anywhere on the window is a drawing to read
+        let dropped = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_path_buf())
+                .find(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf")))
+        });
+        match dropped {
+            Some(p) => {
+                self.drawing_path = p.display().to_string();
+                self.load_drawing();
+            }
+            None if ctx.input(|i| !i.raw.dropped_files.is_empty()) => {
+                self.drawing_reveal = true;
+                (self.drawing_note, self.drawing_failed) = (
+                    "only PDF drawings can be read: drop a .pdf file".into(),
+                    true,
+                );
+            }
+            None => {}
+        }
         if ctx.memory(|m| m.focused().is_none()) {
             self.keyboard(&ctx);
         }

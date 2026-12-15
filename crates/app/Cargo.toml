@@ -11,3 +11,4 @@ unsafe_code = "forbid"
 metrology-core = { path = "../metrology-core" }
 camera = { path = "../camera" }
 eframe = "0.37.0"
+pdf-extract = "0.12"
