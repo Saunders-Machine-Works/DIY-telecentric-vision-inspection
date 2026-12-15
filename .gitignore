@@ -11,6 +11,8 @@
 # Runtime data and output written by the app and the camera examples
 captures/
 measurements.csv
+# part recipes: tied to this machine's fixture and scan window, like the calibration
+recipes/
 *.pgm
 diag_*.png
 probe_*.png

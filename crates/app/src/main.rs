@@ -3,6 +3,7 @@
 mod app;
 mod judge;
 mod log;
+mod recipe;
 mod settings;
 mod view;
 mod worker;

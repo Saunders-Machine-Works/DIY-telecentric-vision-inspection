@@ -8,6 +8,7 @@
 //! number (unless the user asks to see it, and then it is marked as not trusted).
 
 use crate::judge::{judge, Call, DiameterCriteria, Judgement};
+use crate::recipe::{self, LimitsIn, Recipe};
 use crate::settings::Settings;
 use crate::view::{self, View};
 use crate::worker::{
@@ -22,41 +23,29 @@ use metrology_core::thread_standard::{
 use metrology_core::thread_teeth::{Defect, Side};
 use metrology_core::tolerance::Spec;
 use metrology_core::verdict::assess_scan;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 
 type Px = (f64, f64);
 
+/// Where recipes live, relative to the data folder (beside `captures/`).
+const RECIPE_DIR: &str = "recipes";
+
+/// A recipe action that replaces something and so waits for a second click.
+#[derive(Clone)]
+enum Confirm {
+    /// Save the setup over this existing recipe.
+    Overwrite(String),
+    /// Load this recipe, discarding unsaved edits.
+    Load(String),
+}
+
 const GREEN: Color32 = Color32::from_rgb(40, 160, 70);
 const AMBER: Color32 = Color32::from_rgb(220, 160, 20);
 const RED: Color32 = Color32::from_rgb(210, 50, 50);
 const GREY: Color32 = Color32::from_rgb(110, 110, 120);
-
-/// The editable limits of the chosen thread, in inches (kept in inches so editing never
-/// converts back and forth).
-#[derive(Clone, Copy)]
-struct LimitsIn {
-    major_max: f64,
-    major_min: f64,
-    minor_max: f64,
-    minor_min: f64,
-    pd_max: f64,
-    pd_min: f64,
-}
-
-impl LimitsIn {
-    fn of(l: &ThreadLimits) -> Self {
-        LimitsIn {
-            major_max: l.major_max_mm / MM_PER_IN,
-            major_min: l.major_min_mm / MM_PER_IN,
-            minor_max: l.minor_max_mm / MM_PER_IN,
-            minor_min: l.minor_min_mm / MM_PER_IN,
-            pd_max: l.pd_max_mm / MM_PER_IN,
-            pd_min: l.pd_min_mm / MM_PER_IN,
-        }
-    }
-}
 
 pub struct App {
     cmds: Sender<Cmd>,
@@ -100,6 +89,17 @@ pub struct App {
     chosen: usize,
     limits_in: LimitsIn,
     show_untrusted: bool,
+    /// The recipe last loaded or saved, and its contents then (to show unsaved edits).
+    recipe_name: String,
+    recipe_saved: Option<Recipe>,
+    /// Name typed in the Save box, the recipes on disk, and the last recipe message (and
+    /// whether it reports a failure).
+    recipe_entry: String,
+    recipe_list: Vec<String>,
+    recipe_note: String,
+    recipe_failed: bool,
+    /// A recipe action waiting for the operator to confirm it.
+    recipe_confirm: Option<Confirm>,
     /// After a measurement the measured image stays on screen until Live is switched on again.
     hold_image: bool,
     roi_anchor: Option<Vec2>,
@@ -125,10 +125,6 @@ impl App {
             .map(|t| Settings::from_text(&t))
             .unwrap_or_default();
         let catalog = unified_catalog();
-        let chosen = catalog
-            .iter()
-            .position(|t| t.name == saved.thread_size)
-            .unwrap_or(0);
         let mut app = App {
             cmds: cmd_tx,
             events: ev_rx,
@@ -136,16 +132,12 @@ impl App {
             status: "starting".into(),
             connected: false,
             live: false,
-            mode: if saved.thread_mode {
-                Mode::Thread
-            } else {
-                Mode::Diameter
-            },
+            mode: Mode::Diameter,
             cal_path: saved.cal_path,
             calibration: None,
             cal_note: String::new(),
-            rows: saved.rows,
-            cols: saved.cols,
+            rows: (0, 1),
+            cols: (0, 1),
             texture: None,
             frame: None,
             sharp: false,
@@ -161,20 +153,45 @@ impl App {
             armed_click_at: f64::NEG_INFINITY,
             zoom_box_armed: false,
             zoom_drag: None,
-            apply_tolerance: saved.apply_tolerance,
-            nominal_in: saved.nominal_in,
-            plus_in: saved.plus_in,
-            minus_in: saved.minus_in,
-            guard_in: saved.guard_in,
-            limits_in: LimitsIn::of(&catalog[chosen]),
+            apply_tolerance: false,
+            nominal_in: 0.0,
+            plus_in: 0.0,
+            minus_in: 0.0,
+            guard_in: 0.0,
+            limits_in: LimitsIn::of(&catalog[0]),
             catalog,
-            chosen,
+            chosen: 0,
             show_untrusted: false,
+            recipe_entry: String::new(),
+            recipe_saved: None,
+            recipe_list: recipe::list(Path::new(RECIPE_DIR)),
+            recipe_note: String::new(),
+            recipe_failed: false,
+            recipe_confirm: None,
+            recipe_name: String::new(),
             hold_image: false,
             roi_anchor: None,
             last: None,
             busy: false,
         };
+        app.apply_recipe(&saved.recipe);
+        // the saved setup may have been edited after the recipe was loaded: only call it that
+        // recipe again if it still matches the file
+        let current = app.recipe();
+        match recipe::matching_name(Path::new(RECIPE_DIR), &saved.recipe_name, &current) {
+            Some(name) => {
+                app.recipe_entry = name.clone();
+                (app.recipe_name, app.recipe_saved) = (name, Some(current));
+            }
+            None if !saved.recipe_name.is_empty() => app.recipe_message(
+                format!(
+                    "the setup no longer matches recipe {}: load it again or save under a name",
+                    saved.recipe_name
+                ),
+                true,
+            ),
+            None => {}
+        }
         app.load_calibration();
         let _ = app.cmds.send(Cmd::Connect);
         app
@@ -183,15 +200,181 @@ impl App {
     fn settings(&self) -> Settings {
         Settings {
             cal_path: self.cal_path.clone(),
+            recipe_name: self.recipe_name.clone(),
+            recipe: self.recipe(),
+        }
+    }
+
+    /// The part setup as it stands in the editor.
+    fn recipe(&self) -> Recipe {
+        Recipe {
             rows: self.rows,
             cols: self.cols,
+            thread_mode: self.mode == Mode::Thread,
+            apply_tolerance: self.apply_tolerance,
             nominal_in: self.nominal_in,
             plus_in: self.plus_in,
             minus_in: self.minus_in,
             guard_in: self.guard_in,
             thread_size: self.catalog[self.chosen].name.clone(),
-            thread_mode: self.mode == Mode::Thread,
-            apply_tolerance: self.apply_tolerance,
+            limits_in: self.limits_in,
+        }
+    }
+
+    /// Put `r` into the editor. The size is always a catalogue size (parsing keeps the default
+    /// for any other); the fallback only guards against that changing.
+    fn apply_recipe(&mut self, r: &Recipe) {
+        self.mode = if r.thread_mode {
+            Mode::Thread
+        } else {
+            Mode::Diameter
+        };
+        (self.rows, self.cols) = (r.rows, r.cols);
+        self.apply_tolerance = r.apply_tolerance;
+        (self.nominal_in, self.plus_in) = (r.nominal_in, r.plus_in);
+        (self.minus_in, self.guard_in) = (r.minus_in, r.guard_in);
+        match self.catalog.iter().position(|t| t.name == r.thread_size) {
+            Some(i) => (self.chosen, self.limits_in) = (i, r.limits_in),
+            None => (self.chosen, self.limits_in) = (0, LimitsIn::of(&self.catalog[0])),
+        }
+    }
+
+    fn recipe_message(&mut self, text: String, failed: bool) {
+        (self.recipe_note, self.recipe_failed) = (text, failed);
+    }
+
+    fn load_recipe(&mut self, name: &str) {
+        match recipe::load(Path::new(RECIPE_DIR), name) {
+            Ok((name, r)) => {
+                self.apply_recipe(&r);
+                self.recipe_message(format!("loaded {name}"), false);
+                self.recipe_entry = name.clone();
+                (self.recipe_name, self.recipe_saved) = (name, Some(r));
+            }
+            Err(e) => {
+                let kept = match self.recipe_name.as_str() {
+                    "" => "the setup is unchanged".to_string(),
+                    n => format!("still on {n}"),
+                };
+                self.recipe_message(format!("{e} ({kept})"), true);
+            }
+        }
+    }
+
+    fn save_recipe(&mut self, name: &str) {
+        let r = self.recipe();
+        match recipe::save(Path::new(RECIPE_DIR), name, &r) {
+            Ok(name) => {
+                self.recipe_message(format!("saved {name}"), false);
+                self.recipe_entry = name.clone();
+                (self.recipe_name, self.recipe_saved) = (name, Some(r));
+            }
+            Err(e) => self.recipe_message(e, true),
+        }
+        self.recipe_list = recipe::list(Path::new(RECIPE_DIR));
+    }
+
+    /// The recipe section: pick one to load it, or type a name and save the setup as it stands.
+    /// Overwriting a recipe, or loading one over unsaved edits, asks first.
+    fn recipe_panel(&mut self, ui: &mut egui::Ui) {
+        let dir = Path::new(RECIPE_DIR);
+        let edited = self
+            .recipe_saved
+            .as_ref()
+            .is_some_and(|r| *r != self.recipe());
+        // while a prompt is open nothing else may change which recipe it is about: a Replace
+        // confirmed after loading another recipe would write that one's setup over this one
+        let idle = self.recipe_confirm.is_none();
+        ui.add_enabled_ui(idle, |ui| {
+            ui.horizontal(|ui| {
+                ui.strong("Recipe");
+                let shown = match (self.recipe_name.as_str(), edited) {
+                    ("", _) => "none".to_string(),
+                    (n, false) => n.to_string(),
+                    (n, true) => format!("{n} (edited, not saved)"),
+                };
+                let mut pick = None;
+                egui::ComboBox::from_id_salt("recipe")
+                    .selected_text(shown)
+                    .show_ui(ui, |ui| {
+                        for n in &self.recipe_list {
+                            if ui.selectable_label(*n == self.recipe_name, n).clicked() {
+                                pick = Some(n.clone());
+                            }
+                        }
+                    })
+                    .response
+                    .on_hover_text(
+                        "Load a saved part setup: mode, scan window, tolerance or thread limits",
+                    );
+                if let Some(n) = pick {
+                    if edited {
+                        self.recipe_confirm = Some(Confirm::Load(n));
+                    } else {
+                        self.load_recipe(&n);
+                    }
+                }
+                if ui
+                    .button("⟳")
+                    .on_hover_text("Re-read the recipes folder")
+                    .clicked()
+                {
+                    self.recipe_list = recipe::list(dir);
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.recipe_entry)
+                        .hint_text("part number, e.g. BOLT-1-4-20")
+                        .desired_width(220.0),
+                );
+                let name = self.recipe_entry.trim().to_string();
+                if ui
+                    .add_enabled(recipe::valid_name(&name), egui::Button::new("Save"))
+                    .on_disabled_hover_text("Letters, digits, '.', '-' or '_' only, no spaces")
+                    .clicked()
+                {
+                    // read the folder now: a recipe may have been added since it was last listed
+                    match recipe::resolve(dir, &name) {
+                        Some(existing) => self.recipe_confirm = Some(Confirm::Overwrite(existing)),
+                        None => self.save_recipe(&name),
+                    }
+                }
+            });
+        });
+        if let Some(c) = self.recipe_confirm.clone() {
+            let (question, yes) = match &c {
+                Confirm::Overwrite(n) => {
+                    (format!("Replace recipe {n} with this setup?"), "Replace")
+                }
+                Confirm::Load(n) => (
+                    format!("Load {n}? The edits to {} are not saved.", self.recipe_name),
+                    "Load",
+                ),
+            };
+            egui::Frame::new()
+                .stroke(Stroke::new(1.0, AMBER))
+                .corner_radius(4.0)
+                .inner_margin(6.0)
+                .show(ui, |ui| {
+                    ui.label(question);
+                    ui.horizontal(|ui| {
+                        if ui.button(yes).clicked() {
+                            self.recipe_confirm = None;
+                            match &c {
+                                Confirm::Overwrite(n) => self.save_recipe(n),
+                                Confirm::Load(n) => self.load_recipe(n),
+                            }
+                        }
+                        if ui.button("Cancel").clicked() {
+                            self.recipe_confirm = None;
+                        }
+                    });
+                });
+        }
+        if !self.recipe_note.is_empty() {
+            let colour = if self.recipe_failed { RED } else { GREEN };
+            ui.colored_label(colour, &self.recipe_note);
         }
     }
 
@@ -801,6 +984,8 @@ impl App {
     }
 
     fn inspector(&mut self, ui: &mut egui::Ui) {
+        self.recipe_panel(ui);
+        ui.separator();
         ui.horizontal(|ui| {
             ui.label("Mode");
             ui.selectable_value(&mut self.mode, Mode::Diameter, "Diameter");
