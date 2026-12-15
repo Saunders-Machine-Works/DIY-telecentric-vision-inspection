@@ -7,6 +7,7 @@
 //! is, and this file only shows that. A reading that cannot be believed shows no verdict and no
 //! number (unless the user asks to see it, and then it is marked as not trusted).
 
+use crate::judge::{judge, Call, DiameterCriteria, Judgement};
 use crate::settings::Settings;
 use crate::view::{self, View};
 use crate::worker::{
@@ -19,8 +20,8 @@ use metrology_core::thread_standard::{
     fit as fit_range, unified_catalog, Fit, ThreadLimits, MM_PER_IN,
 };
 use metrology_core::thread_teeth::{Defect, Side};
-use metrology_core::tolerance::{Spec, Verdict};
-use metrology_core::verdict::{assess_diameter, assess_scan, thread_verdict, ThreadVerdict};
+use metrology_core::tolerance::Spec;
+use metrology_core::verdict::assess_scan;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
@@ -216,6 +217,21 @@ impl App {
             rows: self.rows,
             cols: self.cols,
         }
+    }
+
+    /// The tolerance as it stands in the editor: `None` when switched off.
+    fn diameter_criteria(&self) -> DiameterCriteria {
+        DiameterCriteria {
+            spec: self
+                .apply_tolerance
+                .then(|| Spec::new(self.nominal_in, self.plus_in, self.minus_in)),
+            guard_in: self.guard_in,
+        }
+    }
+
+    /// The verdict of `m` against the settings now in the editor.
+    fn judgement(&self, m: &Measured) -> Judgement {
+        judge(&m.outcome, &self.diameter_criteria(), &self.limits_mm())
     }
 
     /// True when `m` was measured with the mode, window, thread and calibration now selected.
@@ -443,49 +459,21 @@ impl App {
         let unix = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
-        let (mode, value, verdict, notes) = match &m.outcome {
-            Outcome::Diameter(Ok(d)) => {
-                let trouble = assess_diameter(d);
-                let inches = d.diameter_mm / MM_PER_IN;
-                let spec = self
-                    .apply_tolerance
-                    .then(|| Spec::new(self.nominal_in, self.plus_in, self.minus_in));
-                let verdict = diameter_log_verdict(trouble.is_empty(), spec, inches, self.guard_in);
-                let notes = trouble
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join("; ");
-                ("diameter", format!("{inches:.5} in"), verdict, notes)
-            }
-            Outcome::Diameter(Err(e)) => (
-                "diameter",
-                String::new(),
-                "NO MEASUREMENT".into(),
-                e.clone(),
-            ),
-            Outcome::Thread(Ok(t)) => {
-                let pd = t
-                    .fit
-                    .as_ref()
-                    .map(|f| (f.pd_mm, f.pitch_mm))
-                    .map_err(String::as_str);
-                let teeth = t.teeth.as_ref().map_err(String::as_str);
-                let (verdict, why) = match thread_verdict(&self.limits_mm(), &t.scan, pd, teeth) {
-                    ThreadVerdict::Pass => ("PASS", Vec::new()),
-                    ThreadVerdict::Fail(w) => ("FAIL", w),
-                    ThreadVerdict::NoVerdict(w) => ("NO VERDICT", w),
-                };
-                let value = t.fit.as_ref().map_or(String::new(), |f| {
-                    format!("pitch diameter {:.5} in", f.pd_mm / MM_PER_IN)
-                });
-                ("thread", value, verdict.to_string(), why.join("; "))
-            }
-            Outcome::Thread(Err(e)) => {
-                ("thread", String::new(), "NO MEASUREMENT".into(), e.clone())
-            }
+        let j = self.judgement(m);
+        let mode = match m.job.mode {
+            Mode::Diameter => "diameter",
+            Mode::Thread => "thread",
         };
-        let line = crate::log::row(unix, mode, &value, &verdict, &notes);
+        // the raw reading is logged even when untrusted: the verdict and notes say why
+        let value = match &m.outcome {
+            Outcome::Diameter(Ok(d)) => format!("{:.5} in", d.diameter_mm / MM_PER_IN),
+            Outcome::Thread(Ok(t)) => t.fit.as_ref().map_or(String::new(), |f| {
+                format!("pitch diameter {:.5} in", f.pd_mm / MM_PER_IN)
+            }),
+            Outcome::Diameter(Err(_)) | Outcome::Thread(Err(_)) => String::new(),
+        };
+        let (verdict, notes) = (j.call.label(), j.notes());
+        let line = crate::log::row(unix, mode, &value, verdict, &notes);
         if let Err(e) = crate::log::append("measurements.csv", &line) {
             self.status = format!("could not write measurements.csv: {e}");
         }
@@ -870,19 +858,17 @@ impl App {
             return;
         }
         let Some(m) = &self.last else { return };
+        let j = self.judgement(m);
         match &m.outcome {
             Outcome::Diameter(Ok(d)) => {
-                let spec = self
-                    .apply_tolerance
-                    .then(|| Spec::new(self.nominal_in, self.plus_in, self.minus_in));
+                let spec = self.diameter_criteria().spec.flatten();
                 let secs = (m.grab + m.compute).as_secs_f64();
                 let mut show_anyway = self.show_untrusted;
-                show_diameter(ui, d, spec, self.guard_in, secs, &mut show_anyway);
+                show_diameter(ui, d, &j, spec, secs, &mut show_anyway);
                 self.show_untrusted = show_anyway;
             }
-            Outcome::Diameter(Err(e)) => {
-                big_chip(ui, "NO MEASUREMENT", GREY);
-                ui.label(e);
+            Outcome::Diameter(Err(_)) => {
+                judgement_block(ui, &j);
                 ui.label("The scan window must hold the part with background on both sides.");
             }
             Outcome::Thread(_) => {}
@@ -939,22 +925,21 @@ impl App {
         }
         let limits = self.limits_mm();
         let Some(m) = &self.last else { return };
+        let j = self.judgement(m);
         match &m.outcome {
             Outcome::Thread(Ok(t)) => {
                 let mut show_anyway = self.show_untrusted;
                 show_thread(
                     ui,
                     t,
+                    &j,
                     &limits,
                     (m.grab + m.compute).as_secs_f64(),
                     &mut show_anyway,
                 );
                 self.show_untrusted = show_anyway;
             }
-            Outcome::Thread(Err(e)) => {
-                big_chip(ui, "NO MEASUREMENT", GREY);
-                ui.label(e);
-            }
+            Outcome::Thread(Err(_)) => judgement_block(ui, &j),
             Outcome::Diameter(_) => {}
         }
     }
@@ -979,63 +964,53 @@ fn big_chip(ui: &mut egui::Ui, text: &str, colour: Color32) {
         });
 }
 
-fn verdict_chip(ui: &mut egui::Ui, v: Verdict) {
-    match v {
-        Verdict::Pass => big_chip(ui, "PASS", GREEN),
-        Verdict::Warn => big_chip(ui, "WARN", AMBER),
-        Verdict::Fail => big_chip(ui, "FAIL", RED),
+/// The call as a big chip (none for a plain reading) and the reasons under it.
+fn judgement_block(ui: &mut egui::Ui, j: &Judgement) {
+    let colour = match j.call {
+        Call::Pass => GREEN,
+        Call::Warn => AMBER,
+        Call::Fail => RED,
+        Call::NoVerdict | Call::NoMeasurement | Call::NoTolerance => GREY,
+    };
+    if j.call != Call::NoTolerance {
+        big_chip(ui, j.call.label(), colour);
     }
-}
-
-/// The verdict written to `measurements.csv` for a diameter. `spec` is None when the
-/// tolerance is switched off, Some(None) when it is on but not valid.
-fn diameter_log_verdict(
-    trusted: bool,
-    spec: Option<Option<Spec>>,
-    inches: f64,
-    guard_in: f64,
-) -> String {
-    match (trusted, spec) {
-        (false, _) => "NO VERDICT".into(),
-        (true, None) => "NO TOLERANCE".into(),
-        (true, Some(None)) => "NO VERDICT".into(),
-        (true, Some(Some(s))) => format!("{:?}", s.verdict(inches, guard_in)).to_uppercase(),
+    let text = if j.call == Call::Fail { RED } else { AMBER };
+    // the code is what the robot link and the log report, so the operator can match them
+    for why in &j.reasons {
+        ui.horizontal_wrapped(|ui| {
+            ui.colored_label(text, why.to_string());
+            ui.label(RichText::new(why.code()).small().color(GREY));
+        });
     }
 }
 
 fn show_diameter(
     ui: &mut egui::Ui,
     d: &Diameter,
-    // None: tolerance off (reading only); Some(None): tolerance on but not valid
-    spec: Option<Option<Spec>>,
-    guard_in: f64,
+    j: &Judgement,
+    // the valid tolerance applied, for the deviation line
+    spec: Option<Spec>,
     secs: f64,
     show_anyway: &mut bool,
 ) {
-    let trouble = assess_diameter(d);
     let inches = d.diameter_mm / MM_PER_IN;
-    if trouble.is_empty() {
+    // a judgement carries values only for a reading that can be believed
+    if !j.values.is_empty() {
         ui.label(RichText::new(format!("{inches:.5} in")).size(40.0).strong());
         ui.label(format!("{:.4} mm", d.diameter_mm));
-        match spec {
-            None => {}
-            Some(Some(spec)) => {
-                verdict_chip(ui, spec.verdict(inches, guard_in));
-                let dev = spec.deviation(inches);
-                let arrow = if dev >= 0.0 { "▲" } else { "▼" };
-                let (lo, hi) = spec.limits();
-                ui.label(format!(
-                    "{arrow} {:+.1} µm from nominal   (limits {lo:.4} to {hi:.4} in)",
-                    dev * MM_PER_IN * 1000.0
-                ));
-            }
-            Some(None) => big_chip(ui, "TOLERANCE NOT VALID", GREY),
+        judgement_block(ui, j);
+        if let Some(spec) = spec {
+            let dev = spec.deviation(inches);
+            let arrow = if dev >= 0.0 { "▲" } else { "▼" };
+            let (lo, hi) = spec.limits();
+            ui.label(format!(
+                "{arrow} {:+.1} µm from nominal   (limits {lo:.4} to {hi:.4} in)",
+                dev * MM_PER_IN * 1000.0
+            ));
         }
     } else {
-        big_chip(ui, "NO VERDICT", GREY);
-        for t in &trouble {
-            ui.colored_label(AMBER, t.to_string());
-        }
+        judgement_block(ui, j);
         ui.checkbox(show_anyway, "show the reading anyway (not trusted)");
         if *show_anyway {
             ui.label(
@@ -1118,31 +1093,12 @@ fn fit_label(ui: &mut egui::Ui, what: &str, d_mm: f64, lo: f64, hi: f64) {
 fn show_thread(
     ui: &mut egui::Ui,
     t: &ThreadOutcome,
+    j: &Judgement,
     lim: &ThreadLimits,
     secs: f64,
     show_anyway: &mut bool,
 ) {
-    let pd = t
-        .fit
-        .as_ref()
-        .map(|f| (f.pd_mm, f.pitch_mm))
-        .map_err(String::as_str);
-    let teeth = t.teeth.as_ref().map_err(String::as_str);
-    match thread_verdict(lim, &t.scan, pd, teeth) {
-        ThreadVerdict::Pass => big_chip(ui, "PASS", GREEN),
-        ThreadVerdict::Fail(why) => {
-            big_chip(ui, "FAIL", RED);
-            for w in why {
-                ui.colored_label(RED, w);
-            }
-        }
-        ThreadVerdict::NoVerdict(why) => {
-            big_chip(ui, "NO VERDICT", GREY);
-            for w in why {
-                ui.colored_label(AMBER, w);
-            }
-        }
-    }
+    judgement_block(ui, j);
     ui.separator();
     if !assess_scan(&t.scan).is_empty() {
         ui.checkbox(show_anyway, "show the numbers anyway (not trusted)");
@@ -1322,36 +1278,5 @@ impl eframe::App for App {
 
     fn on_exit(&mut self) {
         let _ = self.cmds.send(Cmd::Quit);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn tolerance_off_never_logs_pass_or_fail() {
-        let spec = Spec::new(0.5, 0.0005, 0.0005);
-        // a 6 mm pin against the 0.5 in default would FAIL if the tolerance were applied
-        assert_eq!(
-            diameter_log_verdict(true, None, 0.2363, 0.0),
-            "NO TOLERANCE"
-        );
-        assert_eq!(diameter_log_verdict(true, Some(spec), 0.2363, 0.0), "FAIL");
-        assert_eq!(diameter_log_verdict(true, Some(spec), 0.5001, 0.0), "PASS");
-    }
-
-    #[test]
-    fn untrusted_or_invalid_tolerance_is_no_verdict() {
-        let spec = Spec::new(0.5, 0.0005, 0.0005);
-        assert_eq!(diameter_log_verdict(false, None, 0.5, 0.0), "NO VERDICT");
-        assert_eq!(
-            diameter_log_verdict(false, Some(spec), 0.5, 0.0),
-            "NO VERDICT"
-        );
-        assert_eq!(
-            diameter_log_verdict(true, Some(None), 0.5, 0.0),
-            "NO VERDICT"
-        );
     }
 }

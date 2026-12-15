@@ -5,7 +5,9 @@
 
 use camera::pylon::PylonCamera;
 use camera::{Camera, RetryPolicy};
-use metrology_core::diameter::{measure_diameter, scan_edges, Diameter, DiameterWindow, EdgeScan};
+use metrology_core::diameter::{
+    measure_diameter, scan_edges, Diameter, DiameterError, DiameterWindow, EdgeScan,
+};
 use metrology_core::field::FieldMap;
 use metrology_core::image::ImageView;
 use metrology_core::thread_measure::{measure_thread, ThreadFit};
@@ -59,9 +61,11 @@ pub struct ThreadOutcome {
     pub teeth: Result<TeethReport, String>,
 }
 
+/// A failed scan keeps its typed error, so the verdict can tell an empty fixture from a bad
+/// window.
 pub enum Outcome {
-    Diameter(Result<Diameter, String>),
-    Thread(Result<Box<ThreadOutcome>, String>),
+    Diameter(Result<Diameter, DiameterError>),
+    Thread(Result<Box<ThreadOutcome>, DiameterError>),
 }
 
 pub struct Measured {
@@ -130,21 +134,13 @@ fn run_job(job: &Job, img: &ImageView) -> Outcome {
     let map = &job.calibration;
     let to_mm = |x: f64, y: f64| map.to_mm(x, y);
     match job.mode {
-        Mode::Diameter => Outcome::Diameter(
-            measure_diameter(img, &to_mm, job.window).map_err(|e| format!("{e:?}")),
-        ),
-        Mode::Thread => Outcome::Thread(
-            scan_edges(img, &to_mm, job.window)
-                .map_err(|e| format!("{e:?}"))
-                .map(|scan| {
-                    let fit =
-                        measure_thread(&scan.left_mm, &scan.right_mm).map_err(|e| format!("{e:?}"));
-                    let teeth =
-                        inspect(&scan.left_mm, &scan.right_mm, &ThreadSpec::unified(job.tpi))
-                            .map_err(|e| format!("{e:?}"));
-                    Box::new(ThreadOutcome { scan, fit, teeth })
-                }),
-        ),
+        Mode::Diameter => Outcome::Diameter(measure_diameter(img, &to_mm, job.window)),
+        Mode::Thread => Outcome::Thread(scan_edges(img, &to_mm, job.window).map(|scan| {
+            let fit = measure_thread(&scan.left_mm, &scan.right_mm).map_err(|e| format!("{e:?}"));
+            let teeth = inspect(&scan.left_mm, &scan.right_mm, &ThreadSpec::unified(job.tpi))
+                .map_err(|e| format!("{e:?}"));
+            Box::new(ThreadOutcome { scan, fit, teeth })
+        })),
     }
 }
 

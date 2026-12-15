@@ -59,6 +59,36 @@ pub enum DiameterError {
     TooFewRows { used: usize, skipped: usize },
 }
 
+impl DiameterError {
+    /// Fixed upper-case word for machines: a window that found nothing is an empty fixture.
+    pub fn code(&self) -> &'static str {
+        match self {
+            DiameterError::BadWindow => "BAD_WINDOW",
+            DiameterError::TooFewRows { used: 0, .. } => "NO_PART",
+            // not SCAN_INCOMPLETE: that is a measured but untrusted scan (NO VERDICT)
+            DiameterError::TooFewRows { .. } => "SCAN_FAILED",
+        }
+    }
+}
+
+impl std::fmt::Display for DiameterError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DiameterError::BadWindow => {
+                write!(f, "the scan window is empty or reaches outside the image")
+            }
+            DiameterError::TooFewRows { used: 0, .. } => {
+                write!(f, "no part found in the scan window")
+            }
+            DiameterError::TooFewRows { used, skipped } => write!(
+                f,
+                "only {used} of {} rows found the part (or lie inside the calibration)",
+                used + skipped
+            ),
+        }
+    }
+}
+
 fn median(mut v: Vec<f64>) -> Option<f64> {
     if v.is_empty() {
         return None;
@@ -335,6 +365,20 @@ mod tests {
                 skipped: 260
             })
         );
+        // an empty window is an empty fixture to a machine; a thin one is an incomplete scan
+        let empty = DiameterError::TooFewRows {
+            used: 0,
+            skipped: 260,
+        };
+        assert_eq!(empty.code(), "NO_PART");
+        assert_eq!(empty.to_string(), "no part found in the scan window");
+        let thin = DiameterError::TooFewRows {
+            used: 30,
+            skipped: 230,
+        };
+        assert_eq!(thin.code(), "SCAN_FAILED");
+        assert!(thin.to_string().starts_with("only 30 of 260 rows"));
+        assert_eq!(DiameterError::BadWindow.code(), "BAD_WINDOW");
     }
 
     #[test]

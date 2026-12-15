@@ -108,12 +108,123 @@ pub fn assess_diameter(d: &Diameter) -> Vec<Untrusted> {
     out
 }
 
+/// One of the three diameters a thread is judged on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dim {
+    Major,
+    Minor,
+    PitchDiameter,
+}
+
+impl Dim {
+    fn name(self) -> &'static str {
+        match self {
+            Dim::Major => "major diameter",
+            Dim::Minor => "minor diameter",
+            Dim::PitchDiameter => "pitch diameter",
+        }
+    }
+}
+
+/// Why a thread failed or could not be judged. `code` is a fixed upper-case word for machines
+/// (the robot link, the log); `Display` is the sentence for the operator.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Reason {
+    Untrusted(Untrusted),
+    TeethNotInspected(String),
+    LimitsInvalid(Dim),
+    WrongPitch {
+        measured_tpi: f64,
+        selected_tpi: f64,
+    },
+    NoPitchDiameter(String),
+    DefectiveTeeth {
+        flagged: usize,
+        total: usize,
+    },
+    Below(Dim),
+    Above(Dim),
+}
+
+impl Untrusted {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Untrusted::UnevenLight { .. } => "LIGHT_UNEVEN",
+            Untrusted::LightNotJudged => "LIGHT_NOT_JUDGED",
+            Untrusted::MissingRows { .. } => "SCAN_INCOMPLETE",
+            Untrusted::RaggedEdges { .. } => "EDGES_RAGGED",
+        }
+    }
+}
+
+impl Reason {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Reason::Untrusted(u) => u.code(),
+            Reason::TeethNotInspected(_) => "TEETH_NOT_INSPECTED",
+            Reason::LimitsInvalid(_) => "LIMITS_INVALID",
+            Reason::WrongPitch { .. } => "WRONG_PITCH",
+            Reason::NoPitchDiameter(_) => "NO_PD",
+            Reason::DefectiveTeeth { .. } => "TOOTH_DEFECT",
+            Reason::Below(Dim::Major) => "MAJOR_LO",
+            Reason::Above(Dim::Major) => "MAJOR_HI",
+            Reason::Below(Dim::Minor) => "MINOR_LO",
+            Reason::Above(Dim::Minor) => "MINOR_HI",
+            Reason::Below(Dim::PitchDiameter) => "PD_LO",
+            Reason::Above(Dim::PitchDiameter) => "PD_HI",
+        }
+    }
+}
+
+impl std::fmt::Display for Reason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Reason::Untrusted(u) => u.fmt(f),
+            Reason::TeethNotInspected(e) => write!(f, "the teeth could not be inspected ({e})"),
+            Reason::LimitsInvalid(d) => write!(f, "the {} limits are not valid", d.name()),
+            Reason::WrongPitch {
+                measured_tpi,
+                selected_tpi,
+            } => write!(
+                f,
+                "the measured pitch {measured_tpi:.3} TPI is not the selected thread's {selected_tpi:.3} TPI: select the right size"
+            ),
+            Reason::NoPitchDiameter(e) => write!(
+                f,
+                "no pitch diameter: the whole-thread fit was refused ({e})"
+            ),
+            Reason::DefectiveTeeth { flagged, total } => {
+                write!(f, "{flagged} of {total} teeth are defective")
+            }
+            Reason::Below(d) => write!(f, "{} below its minimum", d.name()),
+            Reason::Above(d) => write!(f, "{} above its maximum", d.name()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum ThreadVerdict {
     Pass,
-    Fail(Vec<String>),
+    Fail(Vec<Reason>),
     /// Cannot be judged: the reasons.
-    NoVerdict(Vec<String>),
+    NoVerdict(Vec<Reason>),
+}
+
+/// Where `d_mm` stands against `lo..=hi`, as a failure, a no-verdict reason or nothing.
+fn judge_dim(
+    dim: Dim,
+    d_mm: f64,
+    lo: f64,
+    hi: f64,
+    failures: &mut Vec<Reason>,
+    no_verdict: &mut Vec<Reason>,
+) {
+    match fit_range(d_mm, lo, hi) {
+        Fit::Within => {}
+        Fit::Below => failures.push(Reason::Below(dim)),
+        Fit::Above => failures.push(Reason::Above(dim)),
+        Fit::Invalid => no_verdict.push(Reason::LimitsInvalid(dim)),
+    }
 }
 
 /// The verdict of a thread inspection. `fit` is the whole-thread fit's (pitch diameter, pitch) in
@@ -125,66 +236,63 @@ pub fn thread_verdict(
     fit: Result<(f64, f64), &str>,
     teeth: Result<&TeethReport, &str>,
 ) -> ThreadVerdict {
-    let mut no_verdict: Vec<String> = assess_scan(scan).iter().map(ToString::to_string).collect();
+    let mut no_verdict: Vec<Reason> = assess_scan(scan)
+        .into_iter()
+        .map(Reason::Untrusted)
+        .collect();
     let mut failures = Vec::new();
     match teeth {
-        Err(e) => no_verdict.push(format!("the teeth could not be inspected ({e})")),
+        Err(e) => no_verdict.push(Reason::TeethNotInspected(e.to_string())),
         Ok(rep) => {
             let flagged = rep.flagged().count();
             if flagged > 0 {
-                failures.push(format!(
-                    "{flagged} of {} teeth are defective",
-                    rep.teeth.len()
-                ));
+                failures.push(Reason::DefectiveTeeth {
+                    flagged,
+                    total: rep.teeth.len(),
+                });
             }
-            for (what, d_mm, lo, hi) in [
-                (
-                    "major diameter",
-                    2.0 * rep.reference_crest_r_mm,
-                    limits.major_min_mm,
-                    limits.major_max_mm,
-                ),
-                (
-                    "minor diameter",
-                    2.0 * rep.reference_root_r_mm,
-                    limits.minor_min_mm,
-                    limits.minor_max_mm,
-                ),
-            ] {
-                match fit_range(d_mm, lo, hi) {
-                    Fit::Within => {}
-                    Fit::Below => failures.push(format!("{what} below its minimum")),
-                    Fit::Above => failures.push(format!("{what} above its maximum")),
-                    Fit::Invalid => no_verdict.push(format!("the {what} limits are not valid")),
-                }
-            }
+            let (f, n) = (&mut failures, &mut no_verdict);
+            let crest = 2.0 * rep.reference_crest_r_mm;
+            judge_dim(
+                Dim::Major,
+                crest,
+                limits.major_min_mm,
+                limits.major_max_mm,
+                f,
+                n,
+            );
+            let root = 2.0 * rep.reference_root_r_mm;
+            judge_dim(
+                Dim::Minor,
+                root,
+                limits.minor_min_mm,
+                limits.minor_max_mm,
+                f,
+                n,
+            );
         }
     }
     match fit {
         Ok((pd, pitch)) => {
             if (pitch / limits.pitch_mm - 1.0).abs() > MAX_PITCH_ERROR || !pitch.is_finite() {
-                no_verdict.push(format!(
-                    "the measured pitch {:.3} TPI is not the selected thread's {:.3} TPI: select the right size",
-                    25.4 / pitch,
-                    limits.tpi()
-                ));
+                no_verdict.push(Reason::WrongPitch {
+                    measured_tpi: 25.4 / pitch,
+                    selected_tpi: limits.tpi(),
+                });
             }
-            match fit_range(pd, limits.pd_min_mm, limits.pd_max_mm) {
-                Fit::Within => {}
-                Fit::Below => failures.push("pitch diameter below its minimum".to_string()),
-                Fit::Above => failures.push("pitch diameter above its maximum".to_string()),
-                Fit::Invalid => {
-                    no_verdict.push("the pitch diameter limits are not valid".to_string());
-                }
-            }
+            let (f, n) = (&mut failures, &mut no_verdict);
+            judge_dim(
+                Dim::PitchDiameter,
+                pd,
+                limits.pd_min_mm,
+                limits.pd_max_mm,
+                f,
+                n,
+            );
         }
         // a thread already failing on its teeth need not also fit as a whole; otherwise the
         // missing pitch diameter means the thread cannot be passed
-        Err(e) if failures.is_empty() => {
-            no_verdict.push(format!(
-                "no pitch diameter: the whole-thread fit was refused ({e})"
-            ));
-        }
+        Err(e) if failures.is_empty() => no_verdict.push(Reason::NoPitchDiameter(e.to_string())),
         Err(_) => {}
     }
     if !no_verdict.is_empty() {
@@ -325,7 +433,17 @@ mod tests {
         let (l, s) = (limits(), scan(Some(0.0), 500, 500));
         let r = report(vec![Defect::Missing]);
         match thread_verdict(&l, &s, Err("PitchMismatch"), Ok(&r)) {
-            ThreadVerdict::Fail(why) => assert_eq!(why, vec!["1 of 1 teeth are defective"]),
+            ThreadVerdict::Fail(why) => {
+                assert_eq!(
+                    why,
+                    vec![Reason::DefectiveTeeth {
+                        flagged: 1,
+                        total: 1
+                    }]
+                );
+                assert_eq!(why[0].to_string(), "1 of 1 teeth are defective");
+                assert_eq!(why[0].code(), "TOOTH_DEFECT");
+            }
             other => panic!("{other:?}"),
         }
     }
@@ -335,7 +453,10 @@ mod tests {
         let (l, s) = (limits(), scan(Some(0.0), 500, 500));
         let r = report(vec![]);
         match thread_verdict(&l, &s, Err("TooFewPeriods"), Ok(&r)) {
-            ThreadVerdict::NoVerdict(why) => assert!(why[0].contains("TooFewPeriods"), "{why:?}"),
+            ThreadVerdict::NoVerdict(why) => {
+                assert!(why[0].to_string().contains("TooFewPeriods"), "{why:?}");
+                assert_eq!(why[0].code(), "NO_PD");
+            }
             other => panic!("{other:?}"),
         }
     }
@@ -362,13 +483,20 @@ mod tests {
         let (l, s) = (limits(), scan(Some(0.0), 500, 500));
         let r = report(vec![]);
         match thread_verdict(&l, &s, Ok((l.pd_max_mm + 0.01, l.pitch_mm)), Ok(&r)) {
-            ThreadVerdict::Fail(why) => assert_eq!(why, vec!["pitch diameter above its maximum"]),
+            ThreadVerdict::Fail(why) => {
+                assert_eq!(why, vec![Reason::Above(Dim::PitchDiameter)]);
+                assert_eq!(why[0].to_string(), "pitch diameter above its maximum");
+                assert_eq!(why[0].code(), "PD_HI");
+            }
             other => panic!("{other:?}"),
         }
         let mut shallow = report(vec![]);
         shallow.reference_root_r_mm = 5.35; // root diameter 10.7 mm, above the 10.27 mm maximum
         match thread_verdict(&l, &s, Ok(pd_in_limits()), Ok(&shallow)) {
-            ThreadVerdict::Fail(why) => assert_eq!(why, vec!["minor diameter above its maximum"]),
+            ThreadVerdict::Fail(why) => {
+                assert_eq!(why, vec![Reason::Above(Dim::Minor)]);
+                assert_eq!(why[0].code(), "MINOR_HI");
+            }
             other => panic!("{other:?}"),
         }
     }
@@ -379,7 +507,10 @@ mod tests {
         let (pd, pitch) = pd_in_limits();
         // 3 % coarse: the 13 TPI thread is selected but about 12.6 TPI was measured
         match thread_verdict(&l, &s, Ok((pd, pitch * 1.03)), Ok(&r)) {
-            ThreadVerdict::NoVerdict(why) => assert!(why[0].contains("12.62"), "{why:?}"),
+            ThreadVerdict::NoVerdict(why) => {
+                assert!(why[0].to_string().contains("12.62"), "{why:?}");
+                assert_eq!(why[0].code(), "WRONG_PITCH");
+            }
             other => panic!("{other:?}"),
         }
         // 1 % is inside the tolerance
@@ -404,5 +535,56 @@ mod tests {
             thread_verdict(&swapped, &s, Ok(pd_in_limits()), Ok(&r)),
             ThreadVerdict::NoVerdict(_)
         ));
+    }
+
+    #[test]
+    fn every_reason_has_its_fixed_code() {
+        let (l, r) = (limits(), report(vec![]));
+        // uneven light and missing rows: both named, neither a failure
+        let poor = scan(Some(0.05), 300, 500);
+        match thread_verdict(&l, &poor, Ok(pd_in_limits()), Ok(&r)) {
+            ThreadVerdict::NoVerdict(why) => assert_eq!(
+                why.iter().map(Reason::code).collect::<Vec<_>>(),
+                vec!["LIGHT_UNEVEN", "SCAN_INCOMPLETE"]
+            ),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            Reason::Untrusted(Untrusted::LightNotJudged).code(),
+            "LIGHT_NOT_JUDGED"
+        );
+        assert_eq!(
+            Reason::Untrusted(Untrusted::RaggedEdges { sd_mm: 0.02 }).code(),
+            "EDGES_RAGGED"
+        );
+        // a crest 0.02 in under the major minimum, and a failed tooth inspection
+        let s = scan(Some(0.0), 500, 500);
+        let mut small = report(vec![]);
+        small.reference_crest_r_mm = 0.5 * (l.major_min_mm - 0.5);
+        match thread_verdict(&l, &s, Ok(pd_in_limits()), Ok(&small)) {
+            ThreadVerdict::Fail(why) => {
+                assert_eq!(why, vec![Reason::Below(Dim::Major)]);
+                assert_eq!(why[0].code(), "MAJOR_LO");
+                assert_eq!(why[0].to_string(), "major diameter below its minimum");
+            }
+            other => panic!("{other:?}"),
+        }
+        match thread_verdict(&l, &s, Ok(pd_in_limits()), Err("NoTeeth")) {
+            ThreadVerdict::NoVerdict(why) => assert_eq!(why[0].code(), "TEETH_NOT_INSPECTED"),
+            other => panic!("{other:?}"),
+        }
+        let mut nan = limits();
+        nan.minor_min_mm = f64::NAN;
+        match thread_verdict(&nan, &s, Ok(pd_in_limits()), Ok(&r)) {
+            ThreadVerdict::NoVerdict(why) => {
+                assert_eq!(why, vec![Reason::LimitsInvalid(Dim::Minor)]);
+                assert_eq!(why[0].code(), "LIMITS_INVALID");
+                assert_eq!(
+                    why[0].to_string(),
+                    "the minor diameter limits are not valid"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
     }
 }

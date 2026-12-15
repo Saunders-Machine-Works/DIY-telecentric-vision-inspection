@@ -1,6 +1,7 @@
 //! Thread Vision: measure diameters and threads with the backlit telecentric camera.
 
 mod app;
+mod judge;
 mod log;
 mod settings;
 mod view;
