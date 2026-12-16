@@ -163,6 +163,53 @@ pub fn apply(c: &Callout, f: &mut Feature) -> Result<String, String> {
     }
 }
 
+/// Drawing notes that say how a dimension is given, not which feature it is.
+const NOT_NAMES: [&str; 9] = [
+    "REF", "TYP", "THRU", "BASIC", "MAX", "MIN", "NOM", "APPROX", "BSC",
+];
+
+/// A feature name for `found` that none of `taken` uses (ignoring case): the word of its note
+/// if it is one word that names something (`(TARGET)` gives TARGET; `(REF)`, `(TYP)` and the
+/// like do not), else T and the thread size (`T1-2-13`) or D and the dimension's size
+/// (`D0.4995`, with or without a Ø on the drawing); `_2`, `_3`, ... added if taken.
+pub fn feature_name(found: &Found, taken: &[&str]) -> String {
+    let note = found
+        .text
+        .rsplit_once('(')
+        .and_then(|(_, n)| n.strip_suffix(')'))
+        .map(|n| {
+            n.chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+                .collect::<String>()
+        })
+        // one word only: a longer note ("FOR 18mm WRENCH") says what it is for, not its name
+        .filter(|n| {
+            n.chars().any(|c| c.is_ascii_alphabetic())
+                && n.len() <= 32
+                && !n.contains('_')
+                && !NOT_NAMES.iter().any(|w| w.eq_ignore_ascii_case(n))
+                && crate::recipe::valid_name(n)
+        });
+    let size = |v: f64| {
+        let s = format!("{v:.4}");
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    };
+    let base = note.unwrap_or_else(|| match &found.callout {
+        Callout::Thread { size, .. } => format!("T{}", size.replace('/', "-").replace('#', "")),
+        // the camera measures diameters: one without a Ø is still most likely one
+        Callout::Dimension { nominal_in, .. } => format!("D{}", size(*nominal_in)),
+        Callout::UnsupportedThread => "THREAD".into(),
+    });
+    let free = |n: &str| !taken.iter().any(|t| t.eq_ignore_ascii_case(n));
+    if free(&base) {
+        return base;
+    }
+    (2..)
+        .map(|k| format!("{base}_{k}"))
+        .find(|n| free(n))
+        .expect("an unused name exists")
+}
+
 /// Every usable callout in `text`, each listed once: diameters and threads first, then other
 /// dimensions, then unsupported threads, each group in reading order.
 pub fn callouts(text: &str) -> Vec<Found> {
@@ -210,8 +257,11 @@ fn read_at(lines: &[String], i: usize) -> (Vec<Found>, usize) {
     if head.is_some() || sign_next {
         for n in [2, 3] {
             if let Some(group) = lines.get(i..i + n) {
-                let joined = dimensions(&group.join(" "));
-                if joined.len() == 1 {
+                let text = group.join(" ");
+                let joined = dimensions(&text);
+                // the dimension must start on this line, not be one wholly on a later line
+                let here = |f: &Found| text.find(&f.text).is_some_and(|at| at < line.len());
+                if joined.len() == 1 && here(&joined[0]) {
                     return (joined, n);
                 }
             }
@@ -611,6 +661,13 @@ mod tests {
         for line in ["45° X .030", "± .005", "Ø THRU"] {
             assert_eq!(callouts(line), vec![], "{line}");
         }
+        // a joined group must start its dimension on the first line: a number that pairs with
+        // nothing does not swallow a dimension two lines down
+        let texts: Vec<String> = callouts("0.5000\n0.4990 (TARGET)\nØ.2505/.2495")
+            .into_iter()
+            .map(|f| f.text)
+            .collect();
+        assert_eq!(texts, vec!["Ø.2505/.2495", "0.5000/0.4990 (TARGET)"]);
         // a text line followed by a "- NOTE" line joins nothing
         assert_eq!(callouts("ADJUST TOOL T41\n- FOR SMALLER OD"), vec![]);
         // an untoleranced number followed by unrelated text joins nothing
@@ -895,5 +952,33 @@ mod tests {
         let r = pdf_text(&path);
         std::fs::remove_file(&path).unwrap();
         assert!(r.unwrap_err().starts_with("could not read the text of"));
+    }
+
+    #[test]
+    fn ticked_callouts_get_names_from_their_note_or_size_never_a_taken_one() {
+        let found = callouts(
+            "1/2-13 UNC\n#10-24 UNC-2A\n0.5000\n0.4990 (TARGET)\nØ.2505/.2495\n\
+             0.358+0.000 -0.005\n0.5001\n0.4980 (FOR 18mm WRENCH)",
+        );
+        let names: Vec<String> = found.iter().map(|f| feature_name(f, &[])).collect();
+        assert_eq!(
+            names,
+            vec!["T1-2-13", "T10-24", "D0.25", "TARGET", "D0.358", "D0.499"]
+        );
+        assert!(names.iter().all(|n| crate::recipe::valid_name(n)));
+        // taken names (any case) get the next free suffix
+        assert_eq!(feature_name(&found[3], &["target", "TARGET_2"]), "TARGET_3");
+        // notes that say how it is dimensioned, or that no file system takes, are not names
+        for (text, want) in [
+            ("0.358+0.000 -0.005 (REF)", "D0.358"),
+            ("Ø.2505/.2495 (thru)", "D0.25"),
+            ("Ø.2505/.2495 (CON)", "D0.25"),
+        ] {
+            let found = Found {
+                text: text.into(),
+                ..callouts(text)[0].clone()
+            };
+            assert_eq!(feature_name(&found, &[]), want, "{text}");
+        }
     }
 }

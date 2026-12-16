@@ -79,6 +79,8 @@ pub struct App {
     /// whether it reports a failure).
     drawing_path: String,
     drawing: Vec<Found>,
+    /// Which callouts are ticked to become features (one per callout).
+    drawing_ticked: Vec<bool>,
     drawing_note: String,
     drawing_failed: bool,
     /// Open the drawing section on the next frame (a drawing was just loaded or dropped).
@@ -148,6 +150,7 @@ impl App {
             sel: 0,
             drawing_path: String::new(),
             drawing: Vec::new(),
+            drawing_ticked: Vec::new(),
             drawing_note: String::new(),
             drawing_failed: false,
             drawing_reveal: false,
@@ -1092,28 +1095,32 @@ impl App {
         match drawing::pdf_text(&path) {
             Ok(text) => {
                 self.drawing = drawing::callouts(&text);
+                self.drawing_ticked = vec![false; self.drawing.len()];
                 (self.drawing_note, self.drawing_failed) = match self.drawing.len() {
                     0 => (
                         "No tolerances found. The PDF may hold its text as lines (a scan, or fonts exported as geometry): export it again with text kept as text.".into(),
                         true,
                     ),
                     n => (
-                        format!("{n} callouts found: pick which one fills which feature"),
+                        format!("{n} callouts found: tick the ones to check and add them as features, or use one for the selected feature"),
                         false,
                     ),
                 };
             }
             Err(e) => {
                 self.drawing.clear();
+                self.drawing_ticked.clear();
                 (self.drawing_note, self.drawing_failed) = (e, true);
             }
         }
     }
 
-    /// Tolerances from a drawing: load a CAD PDF, then use a callout for the selected feature or
-    /// as a new feature. Nothing is applied until the operator picks it.
+    /// Tolerances from a drawing: load a CAD PDF, then tick the callouts to check and add them
+    /// as features, or use one for the selected feature. Nothing is applied until the operator
+    /// picks it.
     fn drawing_panel(&mut self, ui: &mut egui::Ui) {
-        let mut pick: Option<(usize, bool)> = None;
+        let mut pick: Option<usize> = None;
+        let mut add = false;
         let reveal = std::mem::take(&mut self.drawing_reveal);
         egui::CollapsingHeader::new("Drawing: take tolerances from a PDF")
             .open(reveal.then_some(true))
@@ -1132,16 +1139,26 @@ impl App {
                     let colour = if self.drawing_failed { RED } else { GREEN };
                     ui.colored_label(colour, &self.drawing_note);
                 }
-                let f = self.feature();
-                let room = self.features.len() < MAX_FEATURES;
+                let f = &self.features[self.sel];
+                let ticked = self.drawing_ticked.iter().filter(|&&t| t).count();
                 egui::ScrollArea::vertical()
                     .id_salt("callouts")
                     .max_height(220.0)
                     .show(ui, |ui| {
-                        for (i, found) in self.drawing.iter().enumerate() {
+                        for (i, (found, tick)) in self
+                            .drawing
+                            .iter()
+                            .zip(&mut self.drawing_ticked)
+                            .enumerate()
+                        {
                             let usable = !matches!(found.callout, Callout::UnsupportedThread);
                             let is_thread = matches!(found.callout, Callout::Thread { .. });
                             ui.horizontal_wrapped(|ui| {
+                                ui.add_enabled(usable, egui::Checkbox::without_text(tick))
+                                    .on_hover_text("Tick to measure this: add it as a feature")
+                                    .on_disabled_hover_text(
+                                        "The app has no limits for this thread",
+                                    );
                                 ui.label(RichText::new(&found.text).monospace().strong());
                                 ui.label(RichText::new(found.callout.kind()).small().color(GREY));
                             });
@@ -1161,45 +1178,54 @@ impl App {
                                     })
                                     .clicked()
                                 {
-                                    pick = Some((i, false));
-                                }
-                                if ui
-                                    .add_enabled(room && usable, egui::Button::new("+ New feature"))
-                                    .clicked()
-                                {
-                                    pick = Some((i, true));
+                                    pick = Some(i);
                                 }
                             });
                             ui.add_space(4.0);
                         }
                     });
-            });
-        let Some((i, new)) = pick else { return };
-        let callout = self.drawing[i].callout.clone();
-        if new {
-            let mut f = Feature {
-                name: next_feature_name(&self.features),
-                thread_mode: matches!(callout, Callout::Thread { .. }),
-                ..self.feature().clone()
-            };
-            f.rows = offset_window(f.rows, self.image_size.1);
-            f.cols = offset_window(f.cols, self.image_size.0);
-            match drawing::apply(&callout, &mut f) {
-                Ok(note) => {
-                    self.features.push(f);
-                    self.sel = self.features.len() - 1;
-                    self.show_untrusted = false;
-                    let note = format!("{note}; drag on the image to place its scan window");
-                    (self.drawing_note, self.drawing_failed) = (note, false);
+                if !self.drawing.is_empty() {
+                    let label = match ticked {
+                        1 => "Add 1 ticked as a feature".to_string(),
+                        n => format!("Add {n} ticked as features"),
+                    };
+                    let full = self.features.len() >= MAX_FEATURES
+                        && self.features != [Feature::default()];
+                    add = ui
+                        .add_enabled(ticked > 0 && !full, egui::Button::new(label))
+                        .on_disabled_hover_text(if full {
+                            format!("A part has at most {MAX_FEATURES} features: remove one first")
+                        } else {
+                            "Tick the tolerances to measure first".to_string()
+                        })
+                        .clicked();
                 }
-                Err(e) => (self.drawing_note, self.drawing_failed) = (e, true),
+            });
+        if add {
+            let picked: Vec<Found> = self
+                .drawing
+                .iter()
+                .zip(&self.drawing_ticked)
+                .filter(|(_, &t)| t)
+                .map(|(f, _)| f.clone())
+                .collect();
+            let (features, note) =
+                add_from_drawing(&self.features, &picked, self.sel, self.image_size);
+            if features != self.features {
+                self.sel = features.len() - 1;
+                self.features = features;
+                self.show_untrusted = false;
+                self.drawing_ticked.iter_mut().for_each(|t| *t = false);
             }
-        } else {
-            let sel = self.sel;
-            match drawing::apply(&callout, &mut self.features[sel]) {
-                Ok(note) => (self.drawing_note, self.drawing_failed) = (note, false),
-                Err(e) => (self.drawing_note, self.drawing_failed) = (e, true),
-            }
+            (self.drawing_note, self.drawing_failed) = note;
+            return;
+        }
+        let Some(i) = pick else { return };
+        let callout = self.drawing[i].callout.clone();
+        let sel = self.sel;
+        match drawing::apply(&callout, &mut self.features[sel]) {
+            Ok(note) => (self.drawing_note, self.drawing_failed) = (note, false),
+            Err(e) => (self.drawing_note, self.drawing_failed) = (e, true),
         }
     }
 
@@ -1404,6 +1430,75 @@ fn offset_window((lo, hi): (usize, usize), max: usize) -> (usize, usize) {
     }
 }
 
+/// `features` with a new feature for each of the `picked` callouts, named from the callout, with
+/// the scan window of feature `sel` moved a step further for each feature (so no two new
+/// windows sit on one another), and a note for the operator (and whether it reports a
+/// failure). A setup that is still the untouched default feature is
+/// replaced, not added to; callouts past the most features a recipe may have, or that cannot be
+/// used, are left out and the note says so.
+fn add_from_drawing(
+    features: &[Feature],
+    picked: &[Found],
+    sel: usize,
+    (width, height): (usize, usize),
+) -> (Vec<Feature>, (String, bool)) {
+    let fresh = features == [Feature::default()];
+    let mut out: Vec<Feature> = if fresh { Vec::new() } else { features.to_vec() };
+    let template = features[sel.min(features.len() - 1)].clone();
+    let (mut added, mut skipped) = (Vec::new(), Vec::new());
+    for found in picked {
+        if out.len() >= MAX_FEATURES {
+            skipped.push(format!(
+                "{} (a recipe has at most {MAX_FEATURES} features)",
+                found.text
+            ));
+            continue;
+        }
+        let taken: Vec<&str> = out.iter().map(|f| f.name.as_str()).collect();
+        let mut f = Feature {
+            name: drawing::feature_name(found, &taken),
+            thread_mode: matches!(found.callout, Callout::Thread { .. }),
+            ..template.clone()
+        };
+        let k = out.len();
+        f.rows = spread_window(template.rows, k, height);
+        f.cols = spread_window(template.cols, k, width);
+        match drawing::apply(&found.callout, &mut f) {
+            Ok(_) => {
+                added.push(f.name.clone());
+                out.push(f);
+            }
+            Err(e) => skipped.push(format!("{}: {e}", found.text)),
+        }
+    }
+    if added.is_empty() {
+        let why = format!("nothing added: {}", skipped.join("; "));
+        return (features.to_vec(), (why, true));
+    }
+    let mut note = format!(
+        "added {}{}: place each one's scan window on the image",
+        added.join(", "),
+        if fresh {
+            " (in place of the empty F1)"
+        } else {
+            ""
+        }
+    );
+    if !skipped.is_empty() {
+        note.push_str(&format!("; left out {}", skipped.join("; ")));
+    }
+    (out, (note, !skipped.is_empty()))
+}
+
+/// The scan range `(lo, hi)` moved `k` steps of a sixth of the image size `max`, wrapping
+/// round inside the image, so the windows of several new features do not hide one another.
+fn spread_window((lo, hi): (usize, usize), k: usize, max: usize) -> (usize, usize) {
+    let len = hi.saturating_sub(lo);
+    let room = max.saturating_sub(len) + 1;
+    let lo = (lo + k * (max / 6)) % room;
+    (lo, lo + len)
+}
+
 /// The first of F1, F2, ... that no feature uses yet.
 fn next_feature_name(features: &[Feature]) -> String {
     (1..)
@@ -1574,6 +1669,59 @@ mod tests {
         assert_eq!(logged_name("BOLT", Some(&saved), &saved), "BOLT");
         assert_eq!(logged_name("BOLT", Some(&saved), &edited), "BOLT (edited)");
         assert_eq!(logged_name("", None, &edited), "");
+    }
+
+    #[test]
+    fn ticked_callouts_become_named_features_replacing_an_untouched_setup() {
+        let found = drawing::callouts("1/2-13 UNC\n0.5000\n0.4990 (TARGET)\nM16x1.5");
+        let picked = [found[0].clone(), found[1].clone(), found[2].clone()];
+        let (features, (note, failed)) =
+            add_from_drawing(&[Feature::default()], &picked, 0, (2448, 2048));
+        // the default F1 is replaced; the metric thread is left out and the note says why
+        let names: Vec<&str> = features.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, vec!["T1-2-13", "TARGET"]);
+        assert!(features[0].thread_mode && !features[1].thread_mode);
+        assert_eq!(features[0].thread_size, "1/2-13");
+        assert!(features[1].apply_tolerance);
+        assert!((features[1].nominal_in - 0.4995).abs() < 1e-9);
+        assert!((features[1].plus_in - 0.0005).abs() < 1e-9);
+        // each new window a step further on, so none hides another
+        assert_ne!(features[1].rows, features[0].rows);
+        assert!(failed, "{note}");
+        assert!(note.starts_with("added T1-2-13, TARGET"), "{note}");
+        assert!(note.contains("left out M16x1.5"), "{note}");
+
+        // an edited setup is added to, and names already used are not taken again
+        let (more, _) = add_from_drawing(&features, &picked[1..2], 1, (2448, 2048));
+        let names: Vec<&str> = more.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, vec!["T1-2-13", "TARGET", "TARGET_2"]);
+
+        // at most MAX_FEATURES: the rest are left out, and nothing usable leaves it unchanged
+        let full = vec![features[1].clone(); MAX_FEATURES]
+            .into_iter()
+            .enumerate()
+            .map(|(k, f)| Feature {
+                name: format!("F{k}"),
+                ..f
+            })
+            .collect::<Vec<_>>();
+        let (same, (note, failed)) = add_from_drawing(&full, &picked[1..2], 0, (2448, 2048));
+        assert_eq!(same, full);
+        assert!(failed && note.starts_with("nothing added"), "{note}");
+    }
+
+    #[test]
+    fn spread_windows_never_coincide_for_a_full_recipe_and_stay_in_the_image() {
+        let (rows, cols) = ((940, 1460), (760, 1640));
+        let placed: Vec<_> = (0..MAX_FEATURES)
+            .map(|k| (spread_window(rows, k, 2048), spread_window(cols, k, 2448)))
+            .collect();
+        for (k, (r, c)) in placed.iter().enumerate() {
+            assert_eq!((r.1 - r.0, c.1 - c.0), (520, 880), "size kept");
+            assert!(r.1 <= 2048 && c.1 <= 2448, "{k}: {r:?} {c:?}");
+            assert!(!placed[..k].contains(&(*r, *c)), "{k} repeats: {placed:?}");
+        }
+        assert_eq!(placed[0], (rows, cols));
     }
 
     #[test]
