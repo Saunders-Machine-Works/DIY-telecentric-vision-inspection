@@ -8,7 +8,7 @@
 //! given for a reading that can be believed: an untrusted reading has reasons and no numbers.
 
 use crate::recipe::Feature;
-use crate::worker::{Outcome, ThreadOutcome};
+use crate::worker::{NotPlaced, Outcome, ThreadOutcome};
 use metrology_core::diameter::{Diameter, DiameterError, EdgeScan};
 use metrology_core::thread_standard::{ThreadLimits, MM_PER_IN};
 use metrology_core::thread_teeth::TeethReport;
@@ -64,6 +64,8 @@ pub enum Why {
     Thread(Reason),
     Untrusted(Untrusted),
     Scan(DiameterError),
+    /// The windows follow the part and it was missing or out of place.
+    NotPlaced(NotPlaced),
     Oversize,
     Undersize,
     NearLimit,
@@ -77,6 +79,7 @@ impl Why {
             Why::Thread(r) => r.code(),
             Why::Untrusted(u) => u.code(),
             Why::Scan(e) => e.code(),
+            Why::NotPlaced(e) => e.code(),
             Why::Oversize => "OVERSIZE",
             Why::Undersize => "UNDERSIZE",
             Why::NearLimit => "NEAR_LIMIT",
@@ -91,6 +94,7 @@ impl std::fmt::Display for Why {
             Why::Thread(r) => r.fmt(f),
             Why::Untrusted(u) => u.fmt(f),
             Why::Scan(e) => e.fmt(f),
+            Why::NotPlaced(e) => e.fmt(f),
             Why::Oversize => f.write_str("above the upper limit"),
             Why::Undersize => f.write_str("below the lower limit"),
             Why::NearLimit => f.write_str("inside the limits but close to one"),
@@ -115,10 +119,11 @@ pub struct Judgement {
 
 impl Judgement {
     /// The reasons' sentences joined by "; ", or "" if there are none.
+    /// Each reason as its code and its words (`OVERSIZE: above the upper limit`), for the log.
     pub fn notes(&self) -> String {
         self.reasons
             .iter()
-            .map(ToString::to_string)
+            .map(|r| format!("{}: {r}", r.code()))
             .collect::<Vec<_>>()
             .join("; ")
     }
@@ -157,6 +162,7 @@ pub fn judge_feature(outcome: &Outcome, f: &Feature) -> Judgement {
         Outcome::Diameter(Err(e)) | Outcome::Thread(Err(e)) => {
             Judgement::nothing(Call::NoMeasurement, Why::Scan(e.clone()))
         }
+        Outcome::NotPlaced(e) => Judgement::nothing(Call::NoMeasurement, Why::NotPlaced(e.clone())),
         Outcome::Thread(Ok(t)) => judge_thread_outcome(t, &f.limits_mm()),
     }
 }
@@ -416,7 +422,7 @@ mod tests {
         let j = judge_feature(&out, &Feature::default());
         assert_eq!(j.call, Call::NoMeasurement);
         assert_eq!(codes(&j).join(","), "NO_PART");
-        assert_eq!(j.notes(), "no part found in the scan window");
+        assert_eq!(j.notes(), "NO_PART: no part found in the scan window");
     }
 
     fn scan(imbalance: Option<f64>) -> EdgeScan {
@@ -487,7 +493,7 @@ mod tests {
         assert_eq!(codes(&j).join(","), "TOOTH_DEFECT,PD_LO");
         assert_eq!(
             j.notes(),
-            "1 of 1 teeth are defective; pitch diameter below its minimum"
+            "TOOTH_DEFECT: 1 of 1 teeth are defective; PD_LO: pitch diameter below its minimum"
         );
     }
 

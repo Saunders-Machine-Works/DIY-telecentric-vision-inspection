@@ -11,6 +11,7 @@ use metrology_core::diameter::{
 };
 use metrology_core::field::FieldMap;
 use metrology_core::image::ImageView;
+use metrology_core::locate::{find_part, follow, LocateError, PartPosition};
 use metrology_core::thread_measure::{measure_thread, ThreadFit};
 use metrology_core::thread_teeth::{inspect, TeethReport, ThreadSpec};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -77,12 +78,101 @@ pub struct ThreadOutcome {
 pub enum Outcome {
     Diameter(Result<Diameter, DiameterError>),
     Thread(Result<Box<ThreadOutcome>, DiameterError>),
+    /// The windows follow the part, and it was not where they could follow it: nothing was
+    /// measured.
+    NotPlaced(NotPlaced),
+}
+
+/// Farthest the part may sit from where the windows were taught, pixels (about 3 mm): further
+/// is a part the robot put down wrongly, not one to measure.
+pub const MAX_SHIFT_PX: i64 = 100;
+
+/// Why windows that follow the part could not be placed.
+#[derive(Debug, Clone, PartialEq)]
+pub enum NotPlaced {
+    NotFound(LocateError),
+    /// The part sits this far (rows, columns) from where the windows were taught.
+    Misplaced {
+        rows: i64,
+        cols: i64,
+    },
+    /// Moved with the part, a window would leave the image.
+    OffImage,
+}
+
+impl NotPlaced {
+    /// Fixed upper-case word for machines.
+    pub fn code(&self) -> &'static str {
+        match self {
+            NotPlaced::NotFound(e) => e.code(),
+            NotPlaced::Misplaced { .. } | NotPlaced::OffImage => "PART_MISPLACED",
+        }
+    }
+}
+
+impl std::fmt::Display for NotPlaced {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NotPlaced::NotFound(e) => e.fmt(f),
+            NotPlaced::Misplaced { rows, cols } => {
+                let way = |d: &i64, plus: &str, minus: &str| match d.signum() {
+                    1 => format!("{d} px {plus}"),
+                    -1 => format!("{} px {minus}", -d),
+                    _ => "level".to_string(),
+                };
+                write!(
+                    f,
+                    "the part sits {} and {} from where the boxes were taught (at most {MAX_SHIFT_PX} px either way)",
+                    way(rows, "lower", "higher"),
+                    way(cols, "to the right", "to the left"),
+                )
+            }
+            NotPlaced::OffImage => write!(
+                f,
+                "with the part where it sits, a box would reach off the image"
+            ),
+        }
+    }
+}
+
+/// How far (rows, columns) the part moved from `taught` to `now`.
+pub fn shift_between(taught: PartPosition, now: PartPosition) -> (i64, i64) {
+    (
+        now.top_row as i64 - taught.top_row as i64,
+        (now.centre_col - taught.centre_col).round() as i64,
+    )
+}
+
+/// The windows to measure: the taught ones moved with the part when the recipe follows it
+/// (`taught` is where it stood then, `found` where it is now), else as drawn. An image of
+/// `width` x `height`.
+pub fn place(
+    windows: &[DiameterWindow],
+    taught: Option<PartPosition>,
+    found: &Result<PartPosition, LocateError>,
+    width: usize,
+    height: usize,
+) -> Result<Vec<DiameterWindow>, NotPlaced> {
+    let Some(taught) = taught else {
+        return Ok(windows.to_vec());
+    };
+    let now = (*found).map_err(NotPlaced::NotFound)?;
+    let (rows, cols) = shift_between(taught, now);
+    if rows.abs() > MAX_SHIFT_PX || cols.abs() > MAX_SHIFT_PX {
+        return Err(NotPlaced::Misplaced { rows, cols });
+    }
+    windows
+        .iter()
+        .map(|&w| follow(w, taught, now, width, height).ok_or(NotPlaced::OffImage))
+        .collect()
 }
 
 pub struct Measured {
     pub job: Job,
     /// One per feature of the job, in its order.
     pub outcomes: Vec<Outcome>,
+    /// Where the part was found in this image (whether or not the windows follow it).
+    pub found: Result<PartPosition, LocateError>,
     pub grab: Duration,
     pub compute: Duration,
 }
@@ -142,18 +232,42 @@ pub fn live_frame(pixels: &[u8], width: usize, height: usize, full: bool) -> Fra
     }
 }
 
-fn run_job(job: &Job, img: &ImageView) -> Vec<Outcome> {
-    job.features
-        .iter()
-        .map(|f| run_feature(f, &job.calibration, img))
-        .collect()
+/// Find the part, place the windows, and measure every feature: where the part is, and one
+/// outcome per feature.
+fn run_job(job: &Job, img: &ImageView) -> (Result<PartPosition, LocateError>, Vec<Outcome>) {
+    let found = find_part(img);
+    let taught: Vec<DiameterWindow> = job.features.iter().map(|f| f.window).collect();
+    match place(&taught, job.recipe.part, &found, img.width(), img.height()) {
+        Ok(windows) => {
+            let outcomes = job
+                .features
+                .iter()
+                .zip(&windows)
+                .map(|(f, &w)| run_feature(f, w, &job.calibration, img))
+                .collect();
+            (found, outcomes)
+        }
+        Err(why) => {
+            let outcomes = job
+                .features
+                .iter()
+                .map(|_| Outcome::NotPlaced(why.clone()))
+                .collect();
+            (found, outcomes)
+        }
+    }
 }
 
-fn run_feature(job: &FeatureJob, map: &FieldMap, img: &ImageView) -> Outcome {
+fn run_feature(
+    job: &FeatureJob,
+    window: DiameterWindow,
+    map: &FieldMap,
+    img: &ImageView,
+) -> Outcome {
     let to_mm = |x: f64, y: f64| map.to_mm(x, y);
     match job.mode {
-        Mode::Diameter => Outcome::Diameter(measure_diameter(img, &to_mm, job.window)),
-        Mode::Thread => Outcome::Thread(scan_edges(img, &to_mm, job.window).map(|scan| {
+        Mode::Diameter => Outcome::Diameter(measure_diameter(img, &to_mm, window)),
+        Mode::Thread => Outcome::Thread(scan_edges(img, &to_mm, window).map(|scan| {
             let fit = measure_thread(&scan.left_mm, &scan.right_mm).map_err(|e| format!("{e:?}"));
             let teeth = inspect(&scan.left_mm, &scan.right_mm, &ThreadSpec::unified(job.tpi))
                 .map_err(|e| format!("{e:?}"));
@@ -220,7 +334,7 @@ pub fn spawn(
                                 let t1 = Instant::now();
                                 match ImageView::new(m.width, m.height, &m.pixels) {
                                     Some(img) => {
-                                        let outcomes = run_job(&job, &img);
+                                        let (found, outcomes) = run_job(&job, &img);
                                         let frame = Frame8 {
                                             width: m.width,
                                             height: m.height,
@@ -230,6 +344,7 @@ pub fn spawn(
                                         let measured = Measured {
                                             job,
                                             outcomes,
+                                            found,
                                             grab,
                                             compute: t1.elapsed(),
                                         };
@@ -297,6 +412,52 @@ mod tests {
         let half = live_frame(&px, 4, 2, false);
         assert_eq!((half.width, half.height, half.scale), (2, 1, 2));
         assert_eq!(half.pixels, vec![25, 0]);
+    }
+
+    #[test]
+    fn windows_follow_the_part_only_when_taught_and_never_too_far() {
+        let w = [DiameterWindow {
+            rows: (900, 1000),
+            cols: (1000, 1500),
+        }];
+        let at = |top_row, centre_col| PartPosition {
+            top_row,
+            centre_col,
+        };
+        let taught = Some(at(100, 1250.0));
+        // fixed windows stay put wherever the part is, even if it was not found
+        assert_eq!(
+            place(&w, None, &Err(LocateError::NoPart), 2448, 2048),
+            Ok(w.to_vec())
+        );
+        // followed: moved by the part's move
+        assert_eq!(
+            place(&w, taught, &Ok(at(130, 1230.4)), 2448, 2048),
+            Ok(vec![DiameterWindow {
+                rows: (930, 1030),
+                cols: (980, 1480),
+            }])
+        );
+        // no part, or one too far off: refused with the robot's code
+        let none = place(&w, taught, &Err(LocateError::NoPart), 2448, 2048).unwrap_err();
+        assert_eq!(none.code(), "PART_NOT_FOUND");
+        let far = place(&w, taught, &Ok(at(100, 1351.0)), 2448, 2048).unwrap_err();
+        assert_eq!(far, NotPlaced::Misplaced { rows: 0, cols: 101 });
+        assert_eq!(far.code(), "PART_MISPLACED");
+        // within the limit, but the moved window would leave the image
+        assert_eq!(
+            far.to_string(),
+            "the part sits level and 101 px to the right from where the boxes were taught (at most 100 px either way)"
+        );
+        let up = NotPlaced::Misplaced { rows: -5, cols: -3 }.to_string();
+        assert!(
+            up.starts_with("the part sits 5 px higher and 3 px to the left"),
+            "{up}"
+        );
+        // within the limit, but the moved window would leave the image: said as that
+        let edge = place(&w, taught, &Ok(at(100, 1270.0)), 1510, 2048).unwrap_err();
+        assert_eq!(edge, NotPlaced::OffImage);
+        assert_eq!(edge.code(), "PART_MISPLACED");
     }
 
     #[test]

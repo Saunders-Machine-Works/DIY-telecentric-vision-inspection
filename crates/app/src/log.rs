@@ -42,7 +42,9 @@ pub fn part_rows(id: u64, recipe_name: &str, recipe: &Recipe, outcomes: &[Outcom
             Outcome::Thread(Ok(t)) => t.fit.as_ref().map_or(String::new(), |f| {
                 format!("pitch diameter {:.5} in", f.pd_mm / MM_PER_IN)
             }),
-            Outcome::Diameter(Err(_)) | Outcome::Thread(Err(_)) => String::new(),
+            Outcome::Diameter(Err(_)) | Outcome::Thread(Err(_)) | Outcome::NotPlaced(_) => {
+                String::new()
+            }
         };
         rows.push(row([
             &id,
@@ -102,6 +104,7 @@ mod tests {
     use super::*;
     use crate::recipe::Feature;
     use metrology_core::diameter::{Diameter, DiameterError};
+    use metrology_core::locate::LocateError;
 
     fn reading(inches: f64, imbalance: f64) -> Outcome {
         Outcome::Diameter(Ok(Diameter {
@@ -128,6 +131,7 @@ mod tests {
         };
         Recipe {
             features: vec![pin("SHANK"), pin("HEAD")],
+            part: None,
         }
     }
 
@@ -151,7 +155,7 @@ mod tests {
             rows,
             vec![
                 "17,BOLT-A,SHANK,diameter,0.50010 in,PASS,",
-                "17,BOLT-A,HEAD,diameter,0.50060 in,FAIL,above the upper limit",
+                "17,BOLT-A,HEAD,diameter,0.50060 in,FAIL,OVERSIZE: above the upper limit",
                 "17,BOLT-A,PART,part,,FAIL,",
             ]
         );
@@ -171,11 +175,12 @@ mod tests {
     fn an_untrusted_reading_keeps_its_value_and_a_single_feature_still_has_a_part_row() {
         let one = Recipe {
             features: vec![two_pins().features[0].clone()],
+            part: None,
         };
         let rows = part_rows(5, "PIN", &one, &[reading(0.5, 0.05)]);
         assert_eq!(rows.len(), 2);
         assert!(
-            rows[0].starts_with("5,PIN,SHANK,diameter,0.50000 in,NO VERDICT,\"uneven light: the background beside the part differs by 10 %"),
+            rows[0].starts_with("5,PIN,SHANK,diameter,0.50000 in,NO VERDICT,\"LIGHT_UNEVEN: uneven light: the background beside the part differs by 10 %"),
             "{}",
             rows[0]
         );
@@ -187,7 +192,21 @@ mod tests {
         let rows = part_rows(6, "PIN", &one, &[empty]);
         assert_eq!(
             rows[0],
-            "6,PIN,SHANK,diameter,,NO MEASUREMENT,no part found in the scan window"
+            "6,PIN,SHANK,diameter,,NO MEASUREMENT,NO_PART: no part found in the scan window"
+        );
+    }
+
+    #[test]
+    fn a_part_the_boxes_could_not_follow_logs_its_code_for_every_feature() {
+        let lost = || Outcome::NotPlaced(crate::worker::NotPlaced::NotFound(LocateError::NoPart));
+        let rows = part_rows(8, "PIN", &two_pins(), &[lost(), lost()]);
+        assert_eq!(
+            rows,
+            vec![
+                "8,PIN,SHANK,diameter,,NO MEASUREMENT,PART_NOT_FOUND: no part found in the image",
+                "8,PIN,HEAD,diameter,,NO MEASUREMENT,PART_NOT_FOUND: no part found in the image",
+                "8,PIN,PART,part,,NO MEASUREMENT,",
+            ]
         );
     }
 

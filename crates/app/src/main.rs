@@ -4,6 +4,7 @@ mod app;
 mod drawing;
 mod judge;
 mod log;
+mod placement;
 mod recipe;
 mod results;
 mod settings;

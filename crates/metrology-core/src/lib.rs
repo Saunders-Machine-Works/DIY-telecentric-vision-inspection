@@ -6,6 +6,7 @@ pub mod illumination;
 pub mod image;
 pub mod lattice;
 pub mod linalg;
+pub mod locate;
 pub mod periodic;
 pub mod png;
 pub mod profile;

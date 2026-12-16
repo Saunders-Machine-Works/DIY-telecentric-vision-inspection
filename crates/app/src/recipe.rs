@@ -6,6 +6,9 @@
 //!
 //! In the file each feature starts with a `[feature NAME]` line. Lines before the first such
 //! header form one feature named `F1`, so files written before features existed still read.
+//! An optional `[part]` section holds where the part stood when the scan windows were taught
+//! (`position = TOP_ROW CENTRE_COLUMN`); with it the windows follow the part, without it they
+//! stay where they were drawn.
 //!
 //! The same text format holds the app's saved settings (see `settings.rs`). Parsing returns the
 //! recipe together with every problem it found: the saved settings ignore the problems (a damaged
@@ -13,6 +16,7 @@
 //! never quietly measure a part against another part's limits).
 
 use metrology_core::diameter::DiameterWindow;
+use metrology_core::locate::PartPosition;
 use metrology_core::thread_standard::{unified_catalog, ThreadLimits, MM_PER_IN};
 use std::path::Path;
 use std::sync::OnceLock;
@@ -323,12 +327,15 @@ struct Section<'a> {
 pub struct Recipe {
     /// At least one.
     pub features: Vec<Feature>,
+    /// Where the part stood when the windows were drawn, if they follow the part.
+    pub part: Option<PartPosition>,
 }
 
 impl Default for Recipe {
     fn default() -> Self {
         Recipe {
             features: vec![Feature::default()],
+            part: None,
         }
     }
 }
@@ -353,7 +360,20 @@ impl Recipe {
     }
 
     pub fn to_text(&self) -> String {
-        self.features.iter().map(Feature::to_text).collect()
+        // the column is written in full so it reads back exactly
+        let part = self.part.map_or(String::new(), |p| {
+            format!(
+                "[part]
+position = {} {}
+",
+                p.top_row, p.centre_col
+            )
+        });
+        part + &self
+            .features
+            .iter()
+            .map(Feature::to_text)
+            .collect::<String>()
     }
 
     /// The recipe in `text` and a line for each problem found: a malformed line or value (the
@@ -368,8 +388,24 @@ impl Recipe {
             at: 0,
             lines: Vec::new(),
         }];
+        let mut part_lines: Option<Vec<(usize, &str)>> = None;
+        let mut in_part = false;
         for (i, line) in text.lines().enumerate() {
             let t = line.trim();
+            if t == "[part]" {
+                if part_lines.is_some() {
+                    problems.push(format!("line {}: a second [part] section", i + 1));
+                }
+                part_lines.get_or_insert_with(Vec::new);
+                in_part = true;
+                continue;
+            }
+            if t.starts_with('[') {
+                in_part = false;
+            } else if in_part {
+                part_lines.get_or_insert_with(Vec::new).push((i + 1, line));
+                continue;
+            }
             if t.starts_with('[') {
                 match t
                     .strip_prefix("[feature ")
@@ -416,8 +452,53 @@ impl Recipe {
         if features.is_empty() {
             features.push(Feature::default());
         }
-        (Recipe { features }, problems)
+        let part = part_lines.and_then(|lines| parse_part(&lines, &mut problems));
+        (Recipe { features, part }, problems)
     }
+}
+
+/// The part position in the lines of a `[part]` section; a problem for each bad line, and
+/// `None` unless exactly one good `position` line is there.
+fn parse_part(lines: &[(usize, &str)], problems: &mut Vec<String>) -> Option<PartPosition> {
+    let mut found = None;
+    let before = problems.len();
+    for &(n, line) in lines {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            problems.push(format!("line {n}: not key=value: {line}"));
+            continue;
+        };
+        if k.trim() != "position" {
+            problems.push(format!("line {n}: unknown key in [part]: {}", k.trim()));
+            continue;
+        }
+        let mut it = v.split_whitespace();
+        let row = it.next().and_then(|x| x.parse::<usize>().ok());
+        let col = it.next().and_then(|x| x.parse::<f64>().ok());
+        match (row, col, it.next()) {
+            (Some(top_row), Some(centre_col), None)
+                if centre_col.is_finite() && centre_col >= 0.0 =>
+            {
+                if found.is_some() {
+                    problems.push(format!("line {n}: a second part position"));
+                }
+                found = Some(PartPosition {
+                    top_row,
+                    centre_col,
+                });
+            }
+            _ => problems.push(format!(
+                "line {n}: position must be a row and a column: {}",
+                v.trim()
+            )),
+        }
+    }
+    if found.is_none() && problems.len() == before {
+        problems.push("[part] has no position".into());
+    }
+    found.filter(|_| problems.len() == before)
 }
 
 /// True for a name the robot can send as one word and every file system accepts: 1 to 64
@@ -550,6 +631,88 @@ mod tests {
     fn bolt() -> Recipe {
         Recipe {
             features: vec![thread(), shank()],
+            part: None,
+        }
+    }
+
+    #[test]
+    fn a_taught_part_position_round_trips_exactly() {
+        let r = Recipe {
+            part: Some(PartPosition {
+                top_row: 92,
+                centre_col: 1295.0915581158815,
+            }),
+            ..bolt()
+        };
+        let text = r.to_text();
+        assert!(
+            text.starts_with(
+                "[part]
+position = 92 1295.0915581158815
+[feature THREAD]
+"
+            ),
+            "{text}"
+        );
+        assert_eq!(Recipe::parse(&text, &[]), (r, vec![]));
+        // a recipe without one has fixed boxes
+        assert_eq!(Recipe::parse(&bolt().to_text(), &[]).0.part, None);
+    }
+
+    #[test]
+    fn a_bad_part_section_is_a_problem_and_follows_nothing() {
+        let features = bolt().to_text();
+        for (part, problem) in [
+            (
+                "[part]
+position = 92
+",
+                "line 2: position must be a row and a column: 92",
+            ),
+            (
+                "[part]
+position = -3 100
+",
+                "line 2: position must be a row and a column: -3 100",
+            ),
+            (
+                "[part]
+position = 9 NaN
+",
+                "line 2: position must be a row and a column: 9 NaN",
+            ),
+            (
+                "[part]
+place = 9 100
+",
+                "line 2: unknown key in [part]: place",
+            ),
+            (
+                "[part]
+",
+                "[part] has no position",
+            ),
+            (
+                "[part]
+position = 9 100
+[part]
+position = 9 100
+",
+                "line 3: a second [part] section",
+            ),
+        ] {
+            let (r, problems) = Recipe::parse(&format!("{part}{features}"), &[]);
+            assert_eq!(r.part, None, "{part}");
+            assert_eq!(
+                problems.first().map(String::as_str),
+                Some(problem),
+                "{part}"
+            );
+            assert_eq!(
+                r.features,
+                bolt().features,
+                "the features still read: {part}"
+            );
         }
     }
 

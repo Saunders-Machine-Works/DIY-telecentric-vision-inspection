@@ -10,6 +10,7 @@
 
 use crate::drawing::{self, Callout, Found};
 use crate::judge::{judge_feature, judge_part, DiameterCriteria};
+use crate::placement;
 use crate::recipe::{self, catalog, Feature, LimitsIn, Recipe, MAX_FEATURES};
 use crate::results::{
     big_chip, call_colour, judgement_block, show_diameter, show_thread, AMBER, GREEN, GREY,
@@ -18,10 +19,13 @@ use crate::results::{
 use crate::settings::Settings;
 use crate::view::{self, View};
 use crate::worker::{
-    self, Cmd, Event, FeatureJob, Frame8, FullRes, Job, LiveSlot, Measured, Mode, Outcome,
+    self, shift_between, Cmd, Event, FeatureJob, Frame8, FullRes, Job, LiveSlot, Measured, Mode,
+    Outcome,
 };
 use eframe::egui::{self, Color32, Pos2, Rect, RichText, Sense, Stroke, TextureHandle, Vec2};
 use metrology_core::field::FieldMap;
+use metrology_core::image::ImageView;
+use metrology_core::locate::{self, PartPosition};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
@@ -75,6 +79,10 @@ pub struct App {
     /// (whose scan window a left-drag draws).
     features: Vec<Feature>,
     sel: usize,
+    /// Where the part stood when the scan windows were taught, if they follow the part.
+    part: Option<PartPosition>,
+    /// What the last "Place boxes by size" did, one line per feature (and whether it failed).
+    placed: Vec<(String, bool)>,
     /// The drawing's path, the callouts found in it, and the last drawing message (and
     /// whether it reports a failure).
     drawing_path: String,
@@ -148,6 +156,8 @@ impl App {
             zoom_drag: None,
             features: Vec::new(),
             sel: 0,
+            part: None,
+            placed: Vec::new(),
             drawing_path: String::new(),
             drawing: Vec::new(),
             drawing_ticked: Vec::new(),
@@ -202,12 +212,14 @@ impl App {
     fn recipe(&self) -> Recipe {
         Recipe {
             features: self.features.clone(),
+            part: self.part,
         }
     }
 
     /// Put `r` into the editor, editing its first feature.
     fn apply_recipe(&mut self, r: &Recipe) {
         self.features = r.features.clone();
+        self.part = r.part;
         if self.features.is_empty() {
             self.features.push(Feature::default());
         }
@@ -379,10 +391,103 @@ impl App {
     /// log recorded for it.
     fn is_current(&self, m: &Measured) -> bool {
         m.job.recipe.features == self.features
+            && m.job.recipe.part == self.part
             && self
                 .calibration
                 .as_ref()
                 .is_some_and(|c| Arc::ptr_eq(c, &m.job.calibration))
+    }
+
+    /// How far (rows, columns) the part in the measured image on screen sits from where the
+    /// boxes were taught: they are drawn moved by that much. Zero for fixed boxes, a live image,
+    /// or a part that was not found.
+    fn shown_shift(&self) -> (i64, i64) {
+        match (self.part, self.hold_image, self.last.as_deref()) {
+            (Some(taught), true, Some(Measured { found: Ok(now), .. })) => {
+                shift_between(taught, *now)
+            }
+            _ => (0, 0),
+        }
+    }
+
+    /// Make the boxes follow the part, taught from the part in the measured image on screen
+    /// (`follow`), or stay fixed. Either way every box stays where it is drawn now.
+    fn set_following(&mut self, follow: bool) {
+        let shift = self.shown_shift();
+        let size = self.image_size;
+        for f in &mut self.features {
+            // a box the part's move would push off the image stays as taught
+            if let Some((rows, cols)) = shifted((f.rows, f.cols), shift, size) {
+                (f.rows, f.cols) = (rows, cols);
+            }
+        }
+        let found = self.last.as_deref().and_then(|m| m.found.ok());
+        self.part = if follow { found } else { None };
+        let note = match self.part {
+            Some(p) => format!(
+                "the boxes now follow the part: taught with its end at row {} (save the recipe to keep it)",
+                p.top_row
+            ),
+            None => "the boxes now stay where they are drawn".to_string(),
+        };
+        self.recipe_message(note, false);
+    }
+
+    /// Fixed boxes, or boxes that follow the part, and the buttons to switch.
+    fn part_position_ui(&mut self, ui: &mut egui::Ui) {
+        let found = self
+            .last
+            .as_deref()
+            .filter(|_| self.hold_image)
+            .map(|m| m.found);
+        let teachable = matches!(found, Some(Ok(_)));
+        let why_not = match found {
+            None => "Measure a part first: where it stands is taught from the measured image"
+                .to_string(),
+            Some(Err(e)) => format!("Cannot follow this part: {e}"),
+            Some(Ok(_)) => String::new(),
+        };
+        ui.horizontal_wrapped(|ui| match self.part {
+            None => {
+                ui.label("Boxes: fixed where drawn.");
+                if ui
+                    .add_enabled(teachable, egui::Button::new("Follow the part"))
+                    .on_hover_text(
+                        "Each measurement finds the part's top end and moves every box with it, \
+                         so a part set down a little differently is still measured in the right \
+                         place. Taught from the measured image on screen: the boxes must sit right \
+                         on it.",
+                    )
+                    .on_disabled_hover_text(&why_not)
+                    .clicked()
+                {
+                    self.set_following(true);
+                }
+            }
+            Some(p) => {
+                ui.label(format!(
+                    "Boxes: follow the part (taught with its end at row {}).",
+                    p.top_row
+                ));
+                if ui
+                    .add_enabled(teachable, egui::Button::new("Teach again"))
+                    .on_hover_text(
+                        "Teach from the measured image on screen, with the boxes where they are drawn now",
+                    )
+                    .on_disabled_hover_text(&why_not)
+                    .clicked()
+                {
+                    self.set_following(true);
+                }
+                if ui
+                    .button("Fixed boxes")
+                    .on_hover_text("Stop following the part: the boxes stay where they are drawn now")
+                    .clicked()
+                {
+                    self.set_following(false);
+                }
+            }
+        });
     }
 
     /// The last measurement, if it belongs to the setup now shown.
@@ -749,6 +854,10 @@ impl App {
                 let a = to_img(self.view, p);
                 if self.zoom_box_armed {
                     self.zoom_drag = Some((a, a));
+                } else if self.part.is_some() && !self.hold_image {
+                    // where the part is in a live image is not known: a box drawn there could
+                    // not be kept relative to the part
+                    self.status = "the boxes follow the part: press Measure, then draw them on the measured image".into();
                 } else {
                     self.roi_anchor = Some(a);
                 }
@@ -767,9 +876,18 @@ impl App {
                         a.y.max(img.y),
                     );
                     if x1 - x0 >= 20.0 && y1 - y0 >= 20.0 {
-                        let f = &mut self.features[self.sel];
-                        f.cols = (x0 as usize, x1 as usize);
-                        f.rows = (y0 as usize, y1 as usize);
+                        // drawn on the part as it sits now: kept as where it was taught
+                        let (dy, dx) = self.shown_shift();
+                        let drawn = ((y0 as usize, y1 as usize), (x0 as usize, x1 as usize));
+                        match shifted(drawn, (-dy, -dx), self.image_size) {
+                            Some((rows, cols)) => {
+                                let f = &mut self.features[self.sel];
+                                (f.rows, f.cols) = (rows, cols);
+                            }
+                            None => {
+                                self.status = "that box would leave the image where the boxes were taught: draw it further from the edge".into();
+                            }
+                        }
                     }
                 }
             }
@@ -873,11 +991,17 @@ impl App {
                 Color32::GRAY,
             );
         }
-        // every feature's scan window, the one being edited brighter, each with its name
+        // every feature's scan window, the one being edited brighter, each with its name; moved
+        // with the part in a measured image when the boxes follow it
+        let shift = self.shown_shift();
         for (i, f) in self.features.iter().enumerate() {
+            // a box moved off the image is not drawn: that measurement says PART_MISPLACED
+            let Some((rows, cols)) = shifted((f.rows, f.cols), shift, self.image_size) else {
+                continue;
+            };
             let roi = Rect::from_two_pos(
-                to_screen(f.cols.0 as f64, f.rows.0 as f64),
-                to_screen(f.cols.1 as f64, f.rows.1 as f64),
+                to_screen(cols.0 as f64, rows.0 as f64),
+                to_screen(cols.1 as f64, rows.1 as f64),
             );
             let (width, colour) = if i == self.sel {
                 (2.0, Color32::from_rgb(230, 200, 40))
@@ -1087,6 +1211,82 @@ impl App {
                 self.sel = self.sel.min(self.features.len() - 1);
             }
         });
+        self.part_position_ui(ui);
+        let measured = self.hold_image
+            && self.calibration.is_some()
+            && self.frame.as_ref().is_some_and(|f| f.scale == 1);
+        if ui
+            .add_enabled(measured, egui::Button::new("Place boxes by size"))
+            .on_hover_text(
+                "Finds the plain diameters and threads of the part in the measured image on screen and puts each feature's box on the one of its size. Check each box on the image before measuring.",
+            )
+            .on_disabled_hover_text(
+                "Measure a part first (with the calibration loaded): the boxes are placed on the measured image",
+            )
+            .clicked()
+        {
+            self.place_by_size();
+        }
+        for (line, failed) in &self.placed {
+            ui.colored_label(if *failed { RED } else { GREEN }, line);
+        }
+    }
+
+    /// Put every feature's box on the section of the measured part whose size matches its
+    /// tolerance or thread; a feature with no match keeps its box, and says why.
+    fn place_by_size(&mut self) {
+        let (Some(frame), Some(cal)) = (self.frame.as_ref(), self.calibration.clone()) else {
+            return;
+        };
+        // boxes that follow the part are kept relative to where it was taught: that needs the
+        // part's position in this image
+        if self.part.is_some() {
+            if let Some(Err(e)) = self.last.as_deref().map(|m| m.found) {
+                self.placed = vec![(
+                    format!("cannot place boxes that follow the part: {e}"),
+                    true,
+                )];
+                return;
+            }
+        }
+        let pixels: Vec<f32> = frame.pixels.iter().map(|&p| f32::from(p)).collect();
+        let Some(img) = ImageView::new(frame.width, frame.height, &pixels) else {
+            return;
+        };
+        let to_mm = |x: f64, y: f64| cal.to_mm(x, y);
+        let sections = locate::sections(&img, &to_mm, (0, frame.height));
+        // boxes are found where the part sits in this image, and kept as where they were taught
+        let (dy, dx) = self.shown_shift();
+        let size = self.image_size;
+        self.placed = self
+            .features
+            .iter_mut()
+            .map(|f| match placement::place(f, &sections) {
+                Ok((w, note)) => match shifted((w.rows, w.cols), (-dy, -dx), size) {
+                    Some((rows, cols)) => {
+                        (f.rows, f.cols) = (rows, cols);
+                        (note, false)
+                    }
+                    None => (
+                        format!(
+                            "{}: its box would leave the image where the boxes were taught",
+                            f.name
+                        ),
+                        true,
+                    ),
+                },
+                Err(why) => (why, true),
+            })
+            .collect();
+        if sections.is_empty() {
+            self.placed.insert(
+                0,
+                (
+                    "no part found inside the calibrated region of the image".into(),
+                    true,
+                ),
+            );
+        }
     }
 
     fn load_drawing(&mut self) {
@@ -1313,6 +1513,7 @@ impl App {
                 judgement_block(ui, &j);
                 ui.label("The scan window must hold the part with background on both sides.");
             }
+            Outcome::NotPlaced(_) => judgement_block(ui, &j),
             Outcome::Thread(_) => {}
         }
     }
@@ -1367,7 +1568,7 @@ impl App {
                 show_thread(ui, t, &j, &limits, secs, &mut show_anyway);
                 self.show_untrusted = show_anyway;
             }
-            Outcome::Thread(Err(_)) => judgement_block(ui, &j),
+            Outcome::Thread(Err(_)) | Outcome::NotPlaced(_) => judgement_block(ui, &j),
             Outcome::Diameter(_) => {}
         }
     }
@@ -1497,6 +1698,22 @@ fn spread_window((lo, hi): (usize, usize), k: usize, max: usize) -> (usize, usiz
     let room = max.saturating_sub(len) + 1;
     let lo = (lo + k * (max / 6)) % room;
     (lo, lo + len)
+}
+
+/// A box `(rows, cols)` moved by `(dy, dx)`, or `None` if it would leave an image of `(width,
+/// height)`: the same rule the measurement follows, so a box is drawn exactly where it will
+/// be measured, and one that cannot be is not drawn.
+#[allow(clippy::type_complexity)]
+fn shifted(
+    (rows, cols): ((usize, usize), (usize, usize)),
+    (dy, dx): (i64, i64),
+    (width, height): (usize, usize),
+) -> Option<((usize, usize), (usize, usize))> {
+    let mv = |(a, b): (usize, usize), d: i64, max: usize| {
+        let (a, b) = (a as i64 + d, b as i64 + d);
+        (a >= 0 && b <= max as i64 && a < b).then_some((a as usize, b as usize))
+    };
+    Some((mv(rows, dy, height)?, mv(cols, dx, width)?))
 }
 
 /// The first of F1, F2, ... that no feature uses yet.
@@ -1722,6 +1939,41 @@ mod tests {
             assert!(!placed[..k].contains(&(*r, *c)), "{k} repeats: {placed:?}");
         }
         assert_eq!(placed[0], (rows, cols));
+    }
+
+    #[test]
+    fn a_box_is_shown_stored_and_measured_by_one_rule() {
+        let size = (2448, 2048);
+        let taught = ((900, 1000), (1000, 1500));
+        // shown moved with the part, and a box drawn there is stored back as taught
+        let shown = shifted(taught, (30, -20), size).unwrap();
+        assert_eq!(shown, ((930, 1030), (980, 1480)));
+        assert_eq!(shifted(shown, (-30, 20), size), Some(taught));
+        // the same rule as the measurement: a box the move pushes off the image is refused,
+        // never pushed back in (which would show it where it is not measured)
+        assert_eq!(shifted(((10, 100), (0, 50)), (-11, 0), size), None);
+        assert_eq!(shifted(((10, 100), (2300, 2440)), (0, 20), size), None);
+        assert_eq!(
+            shifted(((10, 100), (2300, 2440)), (0, 8), size),
+            Some(((10, 100), (2308, 2448)))
+        );
+        // and agrees with what the worker measures
+        let w = metrology_core::diameter::DiameterWindow {
+            rows: taught.0,
+            cols: taught.1,
+        };
+        let at = |top_row, centre_col| PartPosition {
+            top_row,
+            centre_col,
+        };
+        let placed = worker::place(
+            &[w],
+            Some(at(100, 1250.0)),
+            &Ok(at(130, 1230.0)),
+            size.0,
+            size.1,
+        );
+        assert_eq!(placed.map(|v| (v[0].rows, v[0].cols)), Ok(shown));
     }
 
     #[test]

@@ -79,6 +79,7 @@ mod tests {
             recipe_name: "BOLT-10-24".into(),
             recipe: Recipe {
                 features: vec![thread, shank],
+                part: None,
             },
         };
         assert_eq!(Settings::from_text(&s.to_text()), s);
