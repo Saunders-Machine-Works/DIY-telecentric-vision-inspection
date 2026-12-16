@@ -1291,7 +1291,7 @@ impl App {
 
     fn load_drawing(&mut self) {
         self.drawing_reveal = true;
-        let path = std::path::PathBuf::from(self.drawing_path.trim().trim_matches('"'));
+        let path = std::path::PathBuf::from(pasted_path(&self.drawing_path));
         match drawing::pdf_text(&path) {
             Ok(text) => {
                 self.drawing = drawing::callouts(&text);
@@ -1716,6 +1716,16 @@ fn shifted(
     Some((mv(rows, dy, height)?, mv(cols, dx, width)?))
 }
 
+/// The file path in what was typed or pasted into a path box: the first quoted path if there
+/// are quotes (Explorer's "Copy as path" adds them, and pasting twice repeats them), else the
+/// text without surrounding spaces.
+fn pasted_path(text: &str) -> &str {
+    text.split('"')
+        .map(str::trim)
+        .find(|p| !p.is_empty())
+        .unwrap_or("")
+}
+
 /// The first of F1, F2, ... that no feature uses yet.
 fn next_feature_name(features: &[Feature]) -> String {
     (1..)
@@ -1974,6 +1984,16 @@ mod tests {
             size.1,
         );
         assert_eq!(placed.map(|v| (v[0].rows, v[0].cols)), Ok(shown));
+    }
+
+    #[test]
+    fn a_path_pasted_once_or_several_times_is_read_as_one_path() {
+        let one = r#""C:\Users\W\Downloads\Gen3 PlugJack Drawing.pdf""#;
+        let path = r"C:\Users\W\Downloads\Gen3 PlugJack Drawing.pdf";
+        assert_eq!(pasted_path(one), path);
+        assert_eq!(pasted_path(&one.repeat(6)), path);
+        assert_eq!(pasted_path(&format!("  {path}  ")), path);
+        assert_eq!(pasted_path(r#" " " "#), "");
     }
 
     #[test]
