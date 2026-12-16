@@ -11,7 +11,7 @@ A fresh clone has only this file. Ask the project owner for a copy of the folder
 |---|---|---|
 | `software/` | Basler pylon 7.5 SDK installer (the `camera` crate grabs frames through pylon); two third-party repos studied for ideas, Loupe (Apache-2.0) and Measurific (MIT) | `docs/OTHER_SOFTWARE_REVIEW.md` |
 | `videos/` | The screen recording of commercial vision-measurement software, plus `segments/`: the split clips, extracted frames, audio and transcripts | `DESIGN_REFERENCE.md` (frame paths are relative to `videos/segments/`) |
-| `documents/` | Vendor brochures and specs (Keyence IM-7000, Mitutoyo Quick Vision), a metrology reference guide, and the pin-gage calibration certificate | `MILESTONES.md` |
+| `documents/` | Vendor brochures and specs (Keyence IM-7000, Mitutoyo Quick Vision), a metrology reference guide, the pin-gage calibration certificate, and a real CAD drawing PDF (Gen3 PlugJack, internal; checks the drawing reader) | `MILESTONES.md`, `crates/app/src/drawing.rs` |
 | `images/` | Photos of the rig, tunnel and masks; the rig layout sketch (`layout.jpg` / `.pptx`); a raw debug frame from the camera (`probe.pgm`) | design discussions only; no code reads them |
 | `prompts/` | The original AI prompts the project started from (`Rust prompt.md`, `Scrape Video.md`) | `MILESTONES.md` |
 | `project-kit/` | The original copy of the agent/process kit whose files now live at the repo root | nothing; kept to compare against |

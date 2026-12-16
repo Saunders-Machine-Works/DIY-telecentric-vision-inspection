@@ -176,7 +176,12 @@ pub fn callouts(text: &str) -> Vec<Found> {
     while i < lines.len() {
         let (found, used) = read_at(&lines, i);
         for f in found {
-            if !out.iter().any(|g| g.callout == f.callout) {
+            // every unsupported thread is the same callout; tell them apart by their text
+            let seen = |g: &Found| {
+                g.callout == f.callout
+                    && (f.callout != Callout::UnsupportedThread || g.text == f.text)
+            };
+            if !out.iter().any(seen) {
                 out.push(f);
             }
         }
@@ -187,52 +192,93 @@ pub fn callouts(text: &str) -> Vec<Found> {
 }
 
 /// The callouts starting at line `i`, and how many lines they used. A line that is only a
-/// number is tried with the next one or two lines joined on (a stacked tolerance), then with
-/// the next line as the other limit (stacked limits).
+/// number (perhaps with a count such as `2X`), or one followed by a line starting with a
+/// tolerance sign, is tried with the next one or two lines joined on (a stacked tolerance); a
+/// number alone is then tried with the number starting the next line as the other limit
+/// (stacked limits, the next line perhaps ending in a note such as `(TARGET)`).
 fn read_at(lines: &[String], i: usize) -> (Vec<Found>, usize) {
     let line = &lines[i];
     let (mut found, rest) = threads(line);
     found.extend(dimensions(&rest));
-    if !found.is_empty() || !is_bare_number(line) {
+    if !found.is_empty() {
         return (found, 1);
     }
-    for n in [2, 3] {
-        if let Some(group) = lines.get(i..i + n) {
-            let joined = dimensions(&group.join(" "));
-            if joined.len() == 1 {
-                return (joined, n);
+    let head = stacked_head(line);
+    let sign_next = lines
+        .get(i + 1)
+        .is_some_and(|l| l.starts_with(['+', '-', '±']));
+    if head.is_some() || sign_next {
+        for n in [2, 3] {
+            if let Some(group) = lines.get(i..i + n) {
+                let joined = dimensions(&group.join(" "));
+                if joined.len() == 1 {
+                    return (joined, n);
+                }
             }
         }
     }
-    // two plain numbers one above the other are stacked limits only if they look like a pair:
-    // written to the same places and within a tight band (two separate dimensions rarely are)
-    if let Some(next) = lines.get(i + 1).filter(|l| is_bare_number(l)) {
-        let next = next.trim_start_matches('Ø');
-        let places = |l: &str| l.rsplit_once('.').map(|(_, d)| d.len());
-        let limits = dimensions(&format!("{line}/{next}"));
-        let tight = match limits.as_slice() {
-            [Found {
-                callout:
-                    Callout::Dimension {
-                        nominal_in,
-                        plus_in,
-                        ..
-                    },
-                ..
-            }] => 2.0 * plus_in <= (0.01 * nominal_in).min(0.010),
-            _ => false,
-        };
-        if tight && places(line) == places(next) {
-            return (limits, 2);
-        }
+    let Some(head) = head else {
+        return (Vec::new(), 1);
+    };
+    // two numbers one above the other are stacked limits only if they look like a pair: written
+    // to the same places and within a tight band (two separate dimensions rarely are)
+    let Some(next) = lines.get(i + 1) else {
+        return (Vec::new(), 1);
+    };
+    // the second line may go on only with a note in brackets or a plain number (a depth): any
+    // other words (a thread, R, DEEP) mean the two numbers are not one dimension's limits
+    let (other, after) = next
+        .trim_start_matches('Ø')
+        .split_once(' ')
+        .unwrap_or((next.trim_start_matches('Ø'), ""));
+    let note = after.starts_with('(') && after.ends_with(')');
+    let depth = decimal(after).is_some_and(|(_, rest)| rest.is_empty());
+    if !decimal(other).is_some_and(|(_, rest)| rest.is_empty())
+        || !(after.is_empty() || note || depth)
+    {
+        return (Vec::new(), 1);
     }
-    (Vec::new(), 1)
+    let places = |l: &str| l.rsplit_once('.').map(|(_, d)| d.len());
+    let limits = dimensions(&format!("{head}/{other}"));
+    match limits.as_slice() {
+        [Found {
+            callout:
+                Callout::Dimension {
+                    nominal_in,
+                    plus_in,
+                    ..
+                },
+            ..
+        }] if 2.0 * plus_in <= (0.02 * nominal_in).min(0.020) && places(head) == places(other) => {
+            // the note is kept so the operator can tell (TARGET) from (SCRAP); a depth is not
+            // shown, as it would read like a tolerance
+            let text = if note {
+                format!("{line}/{other} {after}")
+            } else {
+                format!("{line}/{other}")
+            };
+            let callout = limits[0].callout.clone();
+            (vec![Found { text, callout }], 2)
+        }
+        _ => (Vec::new(), 1),
+    }
 }
 
-/// True for a line that is only a decimal number, with or without a diameter symbol.
-fn is_bare_number(line: &str) -> bool {
-    let body = line.strip_prefix('Ø').unwrap_or(line).trim();
-    decimal(body).is_some_and(|(_, rest)| rest.is_empty())
+/// The number of a line that is only a decimal number, with or without a diameter symbol and a
+/// count such as `2X` in front (the count dropped, the symbol kept).
+fn stacked_head(line: &str) -> Option<&str> {
+    let is_count = |w: &str| {
+        w.strip_suffix(['X', 'x'])
+            .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+    };
+    let body = match line.split_once(' ') {
+        Some((count, b)) if is_count(count) => b,
+        _ => line,
+    };
+    let number = body.strip_prefix('Ø').unwrap_or(body).trim();
+    decimal(number)
+        .is_some_and(|(_, rest)| rest.is_empty())
+        .then_some(body)
 }
 
 /// One spelling for the diameter, plus-minus and minus symbols, no bracketed (millimetre)
@@ -545,23 +591,74 @@ mod tests {
         assert_dim("Ø.2500\n±.0005", dim(0.25, 0.0005, 0.0005, true));
         assert_dim("Ø.2505\n.2495", dim(0.25, 0.0005, 0.0005, true));
         // two separate plain dimensions stacked are not limits: too far apart, or other places
-        assert_eq!(
-            callouts(
-                ".500
-.490"
-            ),
-            vec![]
-        );
+        // (the band may be up to 2 % of the size and .020 in)
+        assert_dim("1.000\n0.990", dim(0.995, 0.005, 0.005, false));
+        assert_eq!(callouts("1.000\n0.979"), vec![]);
         assert_eq!(callouts("1.250\n1.200"), vec![]);
-        assert_eq!(
-            callouts(
-                ".2505
-.250"
-            ),
-            vec![]
-        );
+        assert_eq!(callouts(".2505\n.250"), vec![]);
+        // with a count in front, and the second limit followed by a note or a depth
+        assert_dim("2X Ø.2505\n.2495", dim(0.25, 0.0005, 0.0005, true));
+        assert_eq!(callouts(".2505\n.2495 (GO)")[0].text, ".2505/.2495 (GO)");
+        assert_eq!(callouts("Ø.2505\n.2495 .500")[0].text, "Ø.2505/.2495");
+        // other words after the second number: not a pair, and a thread there is still listed
+        assert_eq!(callouts(".062\n.061 R"), vec![]);
+        assert_eq!(callouts(".750\n.740 DEEP"), vec![]);
+        let found = callouts("0.5000\n0.4990 1/4-20 UNC-2A");
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].text, "1/4-20 UNC-2A");
+        // a word ending in a multi-byte symbol before a number is not a count (this panicked)
+        assert_eq!(callouts("Ø .5000\n.4990").len(), 1);
+        for line in ["45° X .030", "± .005", "Ø THRU"] {
+            assert_eq!(callouts(line), vec![], "{line}");
+        }
+        // a text line followed by a "- NOTE" line joins nothing
+        assert_eq!(callouts("ADJUST TOOL T41\n- FOR SMALLER OD"), vec![]);
         // an untoleranced number followed by unrelated text joins nothing
         assert_eq!(callouts("1.500\nNOTES:\n1. BREAK EDGES"), vec![]);
+    }
+
+    /// The text pdf-extract gave for the callouts of a real CAD drawing (Fusion export, inch):
+    /// stacked limits with a note or a depth after the second limit, a count in front, a plus
+    /// tolerance on the nominal's line with the minus below it, and two metric threads.
+    #[test]
+    fn a_real_drawing_s_callouts_are_all_listed() {
+        let text = "1/2-13 UNC\n(W/ HIGBEE START)\n M16x1.5\n\nM10x1.25   0.49 (MIN)\n\n\
+                    0.5000\n0.4990 (TARGET)\n 2X 0.7087\n0.6998\n(FOR 18mm WRENCH)ADJUST TOOL T42 H11\n\
+                    - FOR SMALLER THREAD\n+ FOR BIGGER THREAD\n\n0.5001\n0.4980 (SCRAP)\n\
+                    45.00°\n 0.358+0.000\n-0.005\n\n3X 0.7087\n0.6998\n\n\
+                    Ø0.5010\n0.5005   0.0005\n(SLIP FIT FOR 1/2in DOWEL)\n";
+        let found = callouts(text);
+        let texts: Vec<&str> = found.iter().map(|f| f.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            vec![
+                "1/2-13 UNC",
+                "Ø0.5010/0.5005",
+                "0.5000/0.4990 (TARGET)",
+                "2X 0.7087/0.6998",
+                "0.5001/0.4980 (SCRAP)",
+                "0.358+0.000 -0.005",
+                "M16x1.5",
+                "M10x1.25",
+            ]
+        );
+        assert!(close(
+            &found[1].callout,
+            &dim(0.50075, 0.00025, 0.00025, true)
+        ));
+        assert!(close(
+            &found[2].callout,
+            &dim(0.4995, 0.0005, 0.0005, false)
+        ));
+        assert!(close(
+            &found[3].callout,
+            &dim(0.70425, 0.00445, 0.00445, false)
+        ));
+        assert!(close(
+            &found[4].callout,
+            &dim(0.49905, 0.00105, 0.00105, false)
+        ));
+        assert!(close(&found[5].callout, &dim(0.358, 0.0, 0.005, false)));
     }
 
     #[test]
