@@ -1326,13 +1326,29 @@ impl App {
             .open(reveal.then_some(true))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.drawing_path)
-                            .hint_text("drop a PDF on the window or paste its path")
-                            .desired_width(260.0),
-                    );
+                    let edited = ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.drawing_path)
+                                .hint_text("drop a PDF on the window or paste its path")
+                                .desired_width(220.0),
+                        )
+                        .changed();
+                    // an old failure no longer applies to a path being edited
+                    if edited && self.drawing_failed {
+                        self.drawing_note.clear();
+                    }
                     if ui.button("Load").clicked() {
                         self.load_drawing();
+                    }
+                    if ui
+                        .add_enabled(!self.drawing_path.is_empty(), egui::Button::new("Clear"))
+                        .on_hover_text("Empty the path box")
+                        .clicked()
+                    {
+                        self.drawing_path.clear();
+                        if self.drawing_failed {
+                            self.drawing_note.clear();
+                        }
                     }
                 });
                 if !self.drawing_note.is_empty() {
